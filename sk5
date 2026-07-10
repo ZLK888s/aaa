@@ -1,0 +1,54 @@
+AWS的Ubuntu22.04系统卸载系统服务
+sudo snap remove amazon-ssm-agent
+
+重启系统
+sudo reboot
+
+BBR加速4
+wget sh.alhttdw.cn/d11.sh && bash d11.sh
+
+UBU2204脚本L2TP
+bash <(curl -Ls https://raw.githubusercontent.com/kaylahvlo7949/ubuntu_l2tp/main/l2.sh)
+
+debian13脚本L2TP
+curl -fsSL https://raw.githubusercontent.com/ZLK888s/aaa/refs/heads/main/debian11-L2.sh -o /root/debian11-L2.sh && chmod +x /root/debian11-L2.sh && bash /root/debian11-L2.sh
+
+debian12脚本L2TP阿里云国内专用
+bash <(curl -Ls https://raw.githubusercontent.com/ZLK888s/aaa/refs/heads/main/DBAL.sh) aliyun
+
+debian13脚本openvpn
+curl -fsSL https://raw.githubusercontent.com/ZLK888s/aaa/refs/heads/main/open.sh -o /root/open.sh && chmod +x /root/open.sh && bash /root/open.sh
+
+一键SS
+bash <(curl -sL https://storage.googleapis.com/tiziblog/ss.sh)
+
+一键SK5
+wget -c http://47.242.231.138/downloads/sk.sh -O sk.sh && chmod +x sk.sh && ./sk.sh abc9999 abc9999 12222 9999 abc9999
+
+https://raw.githubusercontent.com/ZLK888s/aaa/refs/heads/main/open
+XUI安装
+bash <(curl -Ls https://raw.githubusercontent.com/vaxilu/x-ui/master/install.sh)
+y
+Admin@
+Qq123456@
+888
+
+挂机脚本
+curl -fsSL https://get.docker.com | bash && systemctl restart docker 
+docker run --restart=always -d --name tm traffmonetizer/cli_v2 start accept --token T8cV4T7hXLjVDJjOT7Lz4fZTlcHpWes0kjJ7Cnh2hjg=
+
+
+curl -fsSL https://get.docker.com | bash && systemctl restart docker 
+docker rm -f $(docker ps -aq)
+docker run --restart=always -d --name tm traffmonetizer/cli_v2 start accept --token T8cV4T7hXLjVDJjOT7Lz4fZTlcHpWes0kjJ7Cnh2hjg=
+
+
+
+docker rm -f $(docker ps -aq)
+sudo apt-get purge docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+y
+
+sudo apt --fix-broken install
+y
+
+docker ps
