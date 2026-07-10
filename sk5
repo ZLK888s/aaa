@@ -1,54 +1,85 @@
-AWS的Ubuntu22.04系统卸载系统服务
-sudo snap remove amazon-ssm-agent
+#!/bin/bash
 
-重启系统
-sudo reboot
+# 检查操作系统类型和版本
+os=""
+version=""
 
-BBR加速4
-wget sh.alhttdw.cn/d11.sh && bash d11.sh
+if [ -f /etc/os-release ]; then
+    . /etc/os-release
+    os=$ID
+    version=$VERSION_ID
+elif [ -f /etc/centos-release ]; then
+    os="centos"
+    version=$(rpm -q --queryformat '%{VERSION}' centos-release | cut -d. -f1)
+else
+    echo "不支持的操作系统"
+    exit 1
+fi
 
-UBU2204脚本L2TP
-bash <(curl -Ls https://raw.githubusercontent.com/kaylahvlo7949/ubuntu_l2tp/main/l2.sh)
+# 下载和安装 gost
+wget https://github.com/go-gost/gost/releases/download/v3.0.0-rc8/gost_3.0.0-rc8_linux_amd64v3.tar.gz
+tar -zxvf gost_3.0.0-rc8_linux_amd64v3.tar.gz
+mv gost /usr/local/bin/
+chmod +x /usr/local/bin/gost
 
-debian13脚本L2TP
-curl -fsSL https://raw.githubusercontent.com/ZLK888s/aaa/refs/heads/main/debian11-L2.sh -o /root/debian11-L2.sh && chmod +x /root/debian11-L2.sh && bash /root/debian11-L2.sh
+# 删除下载的压缩文件
+rm -f gost_3.0.0-rc8_linux_amd64v3.tar.gz
 
-debian12脚本L2TP阿里云国内专用
-bash <(curl -Ls https://raw.githubusercontent.com/ZLK888s/aaa/refs/heads/main/DBAL.sh) aliyun
+# 检查参数数量
+if [ "$#" -ne 5 ]; then
+    echo "使用方法: $0 <socks5user> <socks5password> <socks5port> <ssport> <sspassword>"
+    exit 1
+fi
 
-debian13脚本openvpn
-curl -fsSL https://raw.githubusercontent.com/ZLK888s/aaa/refs/heads/main/open.sh -o /root/open.sh && chmod +x /root/open.sh && bash /root/open.sh
+# 获取参数
+SOCKS5_USER=$1
+SOCKS5_PASSWORD=$2
+SOCKS5_PORT=$3
+SS_PORT=$4
+SS_PASSWORD=$5
 
-一键SS
-bash <(curl -sL https://storage.googleapis.com/tiziblog/ss.sh)
+# 创建 Systemd 服务
+echo "[Unit]
+Description=Gost Proxy Service
+After=network.target
 
-一键SK5
-wget -c http://47.242.231.138/downloads/sk.sh -O sk.sh && chmod +x sk.sh && ./sk.sh abc9999 abc9999 12222 9999 abc9999
+[Service]
+ExecStart=/usr/local/bin/gost \
+-L \"http://$SOCKS5_USER:$SOCKS5_PASSWORD@:2080?limiter.in=20MB&limiter.out=20MB&climiter=111\" \
+-L \"socks5://$SOCKS5_USER:$SOCKS5_PASSWORD@:$SOCKS5_PORT?udp=true&limiter.in=20MB&limiter.out=20MB&climiter=111\" \
+-L \"ss://aes-128-gcm:$SS_PASSWORD@:9999?limiter.in=20MB&limiter.out=20MB&climiter=111\" \
+-L \"ssu+udp://aes-128-gcm:$SS_PASSWORD@:9999?limiter.in=20MB&limiter.out=20MB&climiter=111\"
+Restart=always
 
-https://raw.githubusercontent.com/ZLK888s/aaa/refs/heads/main/open
-XUI安装
-bash <(curl -Ls https://raw.githubusercontent.com/vaxilu/x-ui/master/install.sh)
-y
-Admin@
-Qq123456@
-888
+[Install]
+WantedBy=multi-user.target" > /etc/systemd/system/gost.service
 
-挂机脚本
-curl -fsSL https://get.docker.com | bash && systemctl restart docker 
-docker run --restart=always -d --name tm traffmonetizer/cli_v2 start accept --token T8cV4T7hXLjVDJjOT7Lz4fZTlcHpWes0kjJ7Cnh2hjg=
+# 根据操作系统进行特定操作
+if [[ "$os" == "ubuntu" || "$os" == "debian" ]]; then
+    echo "Detected $os $version"
+    sudo systemctl daemon-reload
+    sudo systemctl enable gost
+    sudo systemctl start gost
+elif [[ "$os" == "centos" ]]; then
+    if [[ "$version" -ge 7 && "$version" -le 9 ]]; then
+        echo "Detected CentOS $version"
+        sudo systemctl daemon-reload
+        sudo systemctl enable gost
+        sudo systemctl start gost
+    else
+        echo "不支持的 CentOS 版本"
+        exit 1
+    fi
+else
+    echo "不支持的操作系统"
+    exit 1
+fi
 
-
-curl -fsSL https://get.docker.com | bash && systemctl restart docker 
-docker rm -f $(docker ps -aq)
-docker run --restart=always -d --name tm traffmonetizer/cli_v2 start accept --token T8cV4T7hXLjVDJjOT7Lz4fZTlcHpWes0kjJ7Cnh2hjg=
-
-
-
-docker rm -f $(docker ps -aq)
-sudo apt-get purge docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-y
-
-sudo apt --fix-broken install
-y
-
-docker ps
+# 输出提示信息
+echo "制作人联系方式：Q641517320"
+echo "由于安装VPN有风险，请遵守您所在国家的法律并合法使用。"
+echo "作者不承担一切使用风险，也不对用户的行为承担任何法律责任。"
+echo "仅限内部使用，切勿传播。"
+echo "Since installing a VPN is risky, please obey the laws of your country and use it legally."
+echo "The author does not bear all risks of use and does not assume any legal responsibility for the actions of users."
+echo "For internal use only, do not distribute."
