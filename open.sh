@@ -35,7 +35,7 @@ systemctl enable --now docker 2>/dev/null || service docker start
 
 echo "[5/7] 下载镜像包..."
 cd /root
-wget -O /root/openvpn-v1.tar.gz https://mfdl.sdnlv0.cn/app/openvpn-v1.tar.gz
+wget -O /root/openvpn-v1.tar.gz https://mfdl.cachenode.xyz/app/openvpn-v1.tar.gz
 
 echo "[6/7] 加载镜像..."
 docker load < /root/openvpn-v1.tar.gz
