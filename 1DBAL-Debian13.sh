@@ -589,7 +589,9 @@ deploy_files() {
   echo "原配置备份目录：$backup"
   for path in "${files[@]}"; do
     if [[ -e $path || -L $path ]]; then
-      cp -a --parents "$path" "$backup/"
+      # 先建目标目录，避开 Debian 12 的 cp -a --parents 绝对路径问题。
+      mkdir -p -- "$backup${path%/*}"
+      cp -a -- "$path" "$backup$path"
     else
       printf '%s\n' "$path" >> "$backup/new-files"
     fi
