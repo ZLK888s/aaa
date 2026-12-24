@@ -283,13 +283,21 @@ load_openvpn_image() {
     echo "镜像 $OVPN_IMAGE 已存在，跳过下载与加载"
     return 0
   fi
-  if [ ! -s "$OVPN_IMAGE_TAR" ]; then
-    echo "正在下载镜像包 $OVPN_IMAGE_URL ..."
-    curl -fSL --connect-timeout 15 --max-time 600 -o "$OVPN_IMAGE_TAR" "$OVPN_IMAGE_URL" \
-      || wget -T 30 -O "$OVPN_IMAGE_TAR" "$OVPN_IMAGE_URL" \
-      || exiterr "下载镜像包失败: $OVPN_IMAGE_URL"
-  fi
-  docker load < "$OVPN_IMAGE_TAR"
+  local attempt
+  for attempt in 1 2 3; do
+    if [ ! -s "$OVPN_IMAGE_TAR" ]; then
+      echo "正在下载镜像包 $OVPN_IMAGE_URL (第 ${attempt} 次)..."
+      curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 20 --max-time 600 -o "$OVPN_IMAGE_TAR" "$OVPN_IMAGE_URL" \
+        || wget --tries=5 -T 60 -q -O "$OVPN_IMAGE_TAR" "$OVPN_IMAGE_URL" \
+        || true
+    fi
+    if [ -s "$OVPN_IMAGE_TAR" ] && docker load -i "$OVPN_IMAGE_TAR"; then
+      break
+    fi
+    warn "镜像包下载或导入失败 (第 ${attempt} 次)，清理后重试..."
+    rm -f "$OVPN_IMAGE_TAR"
+    sleep 3
+  done
   docker image inspect "$OVPN_IMAGE" >/dev/null 2>&1 || exiterr "加载后未找到镜像 $OVPN_IMAGE"
 }
 
@@ -433,7 +441,7 @@ discover_ips() {
         dev=$(find_iface_by_mac "$mac" || true)
         [ -z "$dev" ] && continue
         if [ "$dev" = "$DEF_IFACE" ]; then
-          pairs=("0:${dev}:${mac}" "${pairs[@]}")
+          pairs+=("0:${dev}:${mac}")
         else
           pairs+=("1:${dev}:${mac}")
         fi
