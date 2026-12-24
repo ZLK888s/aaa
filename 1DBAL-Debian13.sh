@@ -9,17 +9,23 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 umask 022
 
+# 固定的 VPN 测试凭据。请勿在公网使用这些值。
+YOUR_USERNAME='1'
+YOUR_PASSWORD='1'
+YOUR_IPSEC_PSK='1'
+
 exiterr() { printf '错误：%s\n' "$*" >&2; exit 1; }
 bigecho() { printf '\n## %s\n' "$*"; }
 usage() {
   cat <<'HELP'
-用法：bash 1DBAL-Debian13-fixed.sh [aliyun] [--check | --repair-apt]
+用法：bash 1DBAL-Debian13.sh [aliyun] [--check | --repair-apt]
   默认        修复依赖并安装 VPN。请在专用服务器上运行，会备份并更新 VPN 配置。
               停用 firewalld、UFW 和 netfilter-persistent，完成后自动重启。
               在 Debian 12/13 amd64 上自动切换标准内核，验证后删除云内核。
   --check     用本机已有的软件包索引诊断，不更新索引、不安装软件。
   --repair-apt  更新索引，尝试修复依赖并验证，不执行 VPN 配置。
-默认生成随机密码和预共享密钥。可设置 VPN_PUBLIC_IP 指定服务器公网 IPv4。
+安装和续装均使用脚本开头的固定 VPN 凭据，适用于隔离测试环境。
+可设置 VPN_PUBLIC_IP 指定服务器公网 IPv4。
 HELP
 }
 
@@ -200,7 +206,7 @@ schedule_resume() {
   (
     umask 077
     : > "$resume_dir/options"
-    for var in VPN_PUBLIC_IP VPN_USER VPN_PASSWORD VPN_IPSEC_PSK VPN_L2TP_NET \
+    for var in VPN_PUBLIC_IP VPN_L2TP_NET \
       VPN_L2TP_LOCAL VPN_L2TP_POOL VPN_XAUTH_NET VPN_XAUTH_POOL VPN_DNS_SRV1 VPN_DNS_SRV2; do
       if [[ -v $var ]]; then printf '%s=%q\n' "$var" "${!var}" >> "$resume_dir/options"; fi
     done
@@ -337,25 +343,17 @@ reboot_in_five() {
 }
 
 check_creds() {
-  local -a saved=()
-  # 重跑时沿用本修复版生成的凭据，以免更改已连接客户端的密码。
-  if [[ -z ${VPN_USER:-}${VPN_PASSWORD:-}${VPN_IPSEC_PSK:-} ]]; then
-    if [[ -f /etc/1dbal/credentials ]]; then
-      mapfile -t saved < /etc/1dbal/credentials
-      [[ ${#saved[@]} == 3 ]] || exiterr '已有凭据文件不完整，请检查 /etc/1dbal/credentials。'
-      VPN_USER=${saved[0]}
-      VPN_PASSWORD=${saved[1]}
-      VPN_IPSEC_PSK=${saved[2]}
-    else
-      VPN_USER=vpnuser
-      VPN_PASSWORD=$(openssl rand -hex 16)
-      VPN_IPSEC_PSK=$(openssl rand -hex 24)
-    fi
+  # 安装、重跑和重启续装均以本脚本为准，不再读取旧的随机凭据。
+  VPN_USER=$YOUR_USERNAME
+  VPN_PASSWORD=$YOUR_PASSWORD
+  VPN_IPSEC_PSK=$YOUR_IPSEC_PSK
+  [[ $VPN_USER =~ ^[a-zA-Z0-9_.-]{1,64}$ &&
+     $VPN_PASSWORD =~ ^[a-zA-Z0-9_@%+=.-]{1,64}$ &&
+     $VPN_IPSEC_PSK =~ ^[a-zA-Z0-9_@%+=.-]{1,64}$ ]] ||
+    exiterr '请检查脚本开头的 VPN 凭据，三项均须为 1 至 64 个有效字符。'
+  if [[ $VPN_PASSWORD == 1 || $VPN_IPSEC_PSK == 1 ]]; then
+    echo '警告：正在使用极易猜测的 VPN 测试凭据，请勿对公网开放。' >&2
   fi
-  [[ ${VPN_USER:-} =~ ^[a-zA-Z0-9_.-]{1,64}$ &&
-     ${VPN_PASSWORD:-} =~ ^[a-zA-Z0-9_@%+=.-]{12,64}$ &&
-     ${VPN_IPSEC_PSK:-} =~ ^[a-zA-Z0-9_@%+=.-]{20,64}$ ]] ||
-    exiterr '如需自定义凭据，请同时提供 VPN_USER、VPN_PASSWORD（12–64 位）、VPN_IPSEC_PSK（20–64 位），建议使用字母数字。'
 }
 
 check_settings() {
@@ -492,7 +490,7 @@ EOF
 
   # PPP 和 XAuth 账户
   if [[ -f /etc/ppp/chap-secrets ]]; then
-    awk -v u="$VPN_USER" '!(($1==u || $1=="\"" u "\"") && $2=="l2tpd")' \
+    awk -v u="$VPN_USER" '!(("u" $1=="u" u || $1=="\"" u "\"") && ($2=="l2tpd" || $2=="\"l2tpd\""))' \
       /etc/ppp/chap-secrets > "$stage"/etc/ppp/chap-secrets
   fi
 cat >> "$stage"/etc/ppp/chap-secrets <<EOF
@@ -501,7 +499,7 @@ EOF
   local VPN_PASSWORD_ENC
   VPN_PASSWORD_ENC=$(openssl passwd -6 -stdin <<<"$VPN_PASSWORD")
   if [[ -f /etc/ipsec.d/passwd ]]; then
-    awk -F: -v u="$VPN_USER" '!($1==u && $3=="xauth-psk")' \
+    awk -F: -v u="$VPN_USER" '!("u" $1=="u" u && $3=="xauth-psk")' \
       /etc/ipsec.d/passwd > "$stage"/etc/ipsec.d/passwd
   fi
 cat >> "$stage"/etc/ipsec.d/passwd <<EOF
@@ -585,11 +583,12 @@ deploy_files() {
     /usr/local/sbin/1dbal-vpn-rules /etc/systemd/system/1dbal-vpn-rules.service
     /etc/systemd/system/xl2tpd.service.d/1dbal.conf
   )
+  mkdir -p -- /var/backups
   backup=$(mktemp -d /var/backups/1dbal-XXXXXXXX)
   echo "原配置备份目录：$backup"
   for path in "${files[@]}"; do
     if [[ -e $path || -L $path ]]; then
-      # 先建目标目录，避开 Debian 12 的 cp -a --parents 绝对路径问题。
+      # 先建备份子目录，再按原路径保存文件和权限，兼容 Debian 12。
       mkdir -p -- "$backup${path%/*}"
       cp -a -- "$path" "$backup$path"
     else
