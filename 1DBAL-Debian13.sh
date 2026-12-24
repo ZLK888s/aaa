@@ -1,9 +1,9 @@
 #!/bin/bash
-# ECS-LITE-1
+# ECS-LITE-1.1-lowmem
 if [[ -f $0 ]] && LC_ALL=C /usr/bin/grep -qU $'\r$' -- "$0"; then /usr/bin/sed -bi 's/\r$//' -- "$0" && exec /bin/bash "$0" "$@"; exit 1; fi # CRLF
 # 阿里云 ECS，Debian 12 L2TP/IPsec。用 bash 1DBAL-Debian13.sh 直接安装。
 # --repair-apt 仅修复包管理。--build-only 仅修复依赖并构建 Libreswan。
-# 这三个值非常容易猜到，务必先在 ECS 安全组限制来源 IP。
+# 保留原客户端设置。
 YOUR_IPSEC_PSK='1'
 YOUR_USERNAME='1'
 YOUR_PASSWORD='1'
@@ -35,19 +35,64 @@ vpn_memory() {
   local available
   available=$(awk '$1=="MemAvailable:" {print int($2/1024); exit}' /proc/meminfo)
   [[ $available =~ ^[0-9]+$ ]] || { echo '无法读取可用内存。' >&2; return 1; }
-  if (( available < 384 )); then
-    echo "可用内存仅 $available MiB，低于安装保护线 384 MiB。已停止，请先释放内存或升级实例。" >&2
-    return 1
-  fi
   printf '%s\n' "$available"
 }
 
+# 只清理本次创建的文件。仍有数据交换到磁盘时避免强制把这些页读回内存。
+vpn_finish_swap() {
+  local used
+  [[ -n $vpn_swap_path && -f $vpn_swap_path ]] || return 0
+  used=$(awk -v name="$vpn_swap_path" '$1==name {print $4; exit}' /proc/swaps) || return 0
+  if [[ -n $used ]] && { [[ $used != 0 ]] || ! swapoff "$vpn_swap_path"; }; then
+    echo "交换文件仍在使用，已保留 $vpn_swap_path。未写入 fstab，重启后不会自动启用。"
+    return 0
+  fi
+  rm -f -- "$vpn_swap_path"
+}
+
+vpn_prepare_swap() {
+  local free_swap free_disk size tool
+  free_swap=$(awk '$1=="SwapFree:" {print int($2/1024);exit}' /proc/meminfo)
+  [[ $free_swap =~ ^[0-9]+$ ]] || exiterr '无法读取可用交换空间。'
+  if (( free_swap >= 512 )); then
+    bigecho "复用已有交换空间，可用 $free_swap MiB。"
+    return 0
+  fi
+  for tool in mkswap swapon swapoff dd; do
+    command -v "$tool" >/dev/null || exiterr "缺少 $tool，无法补充交换空间。"
+  done
+  free_disk=$(LC_ALL=C df -Pk -- / | awk 'NR==2 {print int($4/1024)}')
+  [[ $free_disk =~ ^[0-9]+$ ]] || exiterr '无法读取根分区可用空间。'
+  # 在系统盘为安装保留 1 GiB，额外空间充足时最多使用 768 MiB。
+  size=$((free_disk - 1024))
+  (( size <= 768 )) || size=768
+  (( size + free_swap >= 512 )) || exiterr "交换空间不足，系统盘还需释放 $((512 - size - free_swap)) MiB 才能安全补齐。"
+  vpn_swap_path=$(mktemp /.1dbal-swap.XXXXXXXX) || exiterr '创建临时交换文件失败。'
+  trap vpn_finish_swap EXIT
+  chmod 600 "$vpn_swap_path" || exiterr '设置交换文件权限失败。'
+  bigecho "正在准备 $size MiB 临时交换空间，请等待..."
+  if ! vpn_limited dd if=/dev/zero of="$vpn_swap_path" bs=1M count="$size" conv=fsync status=none ||
+     ! mkswap "$vpn_swap_path" >/dev/null || ! swapon "$vpn_swap_path"; then
+    exiterr '无法启用临时交换文件，请查看上方的磁盘或系统错误。'
+  fi
+  bigecho '临时交换空间已启用。'
+}
+
+VPN_LOW_MEMORY=0
 vpn_limited() {
   local available high ceiling=0
+  local -x VPN_CPU_PERCENT=50
   available=$(vpn_memory) || return 1
-  high=$((available / 2))
-  (( high <= 512 )) || high=512
-  local limits=(--property=CPUQuota=50% "--property=MemoryHigh=${high}M")
+  if (( VPN_LOW_MEMORY == 1 || available < 384 )); then
+    VPN_CPU_PERCENT=25
+    high=$((available * 3 / 5))
+    (( high >= 80 )) || high=80
+    (( high <= 160 )) || high=160
+  else
+    high=$((available / 2))
+    (( high <= 512 )) || high=512
+  fi
+  local limits=("--property=CPUQuota=${VPN_CPU_PERCENT}%" "--property=MemoryHigh=${high}M")
   if [[ $1 == apt-get || $1 == dpkg ]]; then
     # Debian 12 mkinitramfs 在可复现构建模式下不强制启用所有压缩线程。
     local -x SOURCE_DATE_EPOCH
@@ -56,6 +101,7 @@ vpn_limited() {
   # 硬上限只给解包和编译，避免主动中断 dpkg 和内核包配置。
   if [[ $1 == make || $1 == tar ]]; then
     ceiling=$((available * 2 / 3))
+    if (( VPN_CPU_PERCENT == 25 )); then ceiling=$((high + 48)); fi
     (( ceiling <= 768 )) || ceiling=768
     limits+=("--property=MemoryMax=${ceiling}M")
   fi
@@ -68,7 +114,7 @@ vpn_limited() {
       [[ $group == /* ]] || fail_limit
       dir=/sys/fs/cgroup$group
       read -r quota period < "$dir/cpu.max" || fail_limit
-      [[ $quota =~ ^[0-9]+$ && $period =~ ^[0-9]+$ ]] && (( quota > 0 && quota * 2 <= period )) || fail_limit
+      [[ $quota =~ ^[0-9]+$ && $period =~ ^[0-9]+$ ]] && (( quota > 0 && quota * 100 <= period * VPN_CPU_PERCENT )) || fail_limit
       read -r value < "$dir/memory.high" || fail_limit
       [[ $value == "$((high * 1048576))" ]] || fail_limit
       if (( ceiling > 0 )); then
@@ -91,6 +137,7 @@ vpn_resources_init() {
   vpn_check_disk /var 512
   vpn_check_disk /boot 160
   available=$(vpn_memory) || exit 1
+  if (( available < 384 )); then VPN_LOW_MEMORY=1; fi
   export DEBIAN_FRONTEND=noninteractive DPKG_DEB_THREADS_MAX=1 MAKEFLAGS=-j1
   export XZ_DEFAULTS=-T1 ZSTD_NBTHREADS=1 NEEDRESTART_MODE=l
   vpn_limited /bin/true || exiterr '无法在资源限制下运行，未启动安装。'
@@ -102,7 +149,12 @@ vpn_resources_init() {
     echo "上次启动末尾的相关内核记录（仅供排查）" >&2
     echo "$clues" >&2
   fi
-  bigecho "可用内存 $available MiB。包管理和编译最多占半个 CPU 核心，内存按当前可用量动态限流。"
+  if (( VPN_LOW_MEMORY == 1 )); then
+    bigecho "可用内存 $available MiB，自动进入低内存模式。包管理与编译限制为单核的 25%，耗时会更长。"
+    vpn_prepare_swap
+  else
+    bigecho "可用内存 $available MiB。包管理和编译最多占半个 CPU 核心，内存按当前可用量动态限流。"
+  fi
 }
 
 # 检测Debian版本
@@ -1104,7 +1156,6 @@ esac
 check_root
 echo '默认阿里云模式。不换源，不主动更换或删除内核，不关闭防火墙，不自动重启。'
 echo '若存在未完成的内核依赖，APT 可能补装对应内核并更新启动文件。'
-echo '请先在安全组把 UDP 500/4500 限制到可信客户端 IP，勿对公网开放 UDP 1701。'
 vpn_resources_init
 case "${1:-}" in
   --repair-apt) vpn_apt_repair ;;
