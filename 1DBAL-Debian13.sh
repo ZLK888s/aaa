@@ -1,6 +1,8 @@
 #!/bin/bash
 # 修复版本的IPsec/L2TP VPN安装脚本
 # 支持 Debian 11、12 与 13（trixie）
+# 阿里云：bash 1DBAL-Debian13.sh aliyun
+# 只检查并修复依赖：bash 1DBAL-Debian13.sh --repair-apt
 
 YOUR_IPSEC_PSK='1'
 YOUR_USERNAME='1'
@@ -173,7 +175,8 @@ EOF
   # 安装内核（12/13：云镜像常见 cloud 内核无 PPP，与 bookworm 相同处理）
   if [ "$DEBIAN_VERSION" = "12" ] || [ "$DEBIAN_VERSION" = "13" ]; then
     # 安装含 PPP 支持的标准内核（cloud 内核禁用了 CONFIG_PPP，L2TP VPN 无法使用）
-    apt-get install -y "$KERNEL_PACKAGE" || echo "警告: 内核安装失败，继续..."
+    apt-get --no-remove install -y "$KERNEL_PACKAGE" || vpn_apt_error "内核安装失败，停止后续操作"
+    vpn_apt_repair
 
     # 移除 cloud 内核：cloud 内核禁用了 PPP，若同时存在 GRUB 会优先引导 cloud
     echo "移除 cloud 内核以确保标准内核优先引导..."
@@ -234,7 +237,7 @@ RCEOF
     fi
   else
     # Debian 11 使用通用内核包
-    apt-get install linux-image-amd64 -y || echo "警告: 内核安装失败，继续..."
+    apt-get --no-remove install linux-image-amd64 -y || vpn_apt_error "内核安装失败，停止后续操作"
     if command -v update-grub >/dev/null 2>&1; then
       update-grub || echo "警告: GRUB更新失败"
     fi
@@ -291,7 +294,7 @@ check_vz() {
 }
 
 check_lxc() {
-  if [ "$container" = "lxc" ] && [ ! -e /dev/ppp ]; then
+  if [ "${container:-}" = "lxc" ] && [ ! -e /dev/ppp ]; then
 cat 1>&2 <<'EOF'
 ================================================
 警告: 检测到LXC容器环境，可能需要额外配置
@@ -479,10 +482,72 @@ wait_for_apt() {
   done
 }
 
+# Debian 包管理修复。先修复未完成的事务，再安装 VPN 的软件包。
+# --repair-apt 单独运行此步，不启动 VPN、不修改软件源、不会自动重启。
+vpn_apt_error() {
+  echo "包管理操作失败，当前磁盘和 dpkg 状态如下。" >&2
+  df -h / /boot >&2
+  dpkg --audit >&2
+  exiterr "$1。请保留第一条错误及其上方的包名，不要删除锁文件或手动删除内核。"
+}
+
+vpn_apt_repair() {
+  local audit check plan
+  local -x LC_ALL=C DEBIAN_FRONTEND=noninteractive
+  local opts=(-o DPkg::Lock::Timeout=120 -o Acquire::Retries=2)
+  wait_for_apt
+  bigecho '检查 APT 依赖与未完成的 dpkg 配置...'
+  audit=$(dpkg --audit) || vpn_apt_error "无法读取 dpkg 状态"
+  if check=$(apt-get "${opts[@]}" check 2>&1) && [[ -z $audit ]]; then
+    echo 'APT 依赖正常，dpkg 没有未完成的配置。'
+    return 0
+  fi
+  printf '%s\n%s\n' "$audit" "$check"
+  df -h / /boot
+  # 仅在 dpkg 明确提示中断时先处理它。缺依赖时，交由 APT 先补齐软件包。
+  if [[ $check == *"dpkg was interrupted"* ]]; then
+    dpkg --configure -a || echo '仍有未配置项，接下来用 APT 模拟修复。' >&2
+  fi
+  if ! plan=$(apt-get "${opts[@]}" -s --fix-broken install 2>&1); then
+    echo "$plan" >&2
+    vpn_apt_error 'APT 无法制定修复方案'
+  fi
+  echo "$plan"
+  if grep -Eq '^(Remv|Purg) ' <<< "$plan"; then
+    exiterr '修复方案要求移除软件包，未执行。请先检查依赖关系。'
+  fi
+  bigecho '仅补齐依赖，不进行全系统升级。内核包生成 initramfs 时请等待。'
+  apt-get "${opts[@]}" --no-remove -y --fix-broken install || vpn_apt_error '补装依赖失败'
+  dpkg --configure -a || vpn_apt_error 'dpkg 配置未完成'
+  apt-get "${opts[@]}" check || vpn_apt_error 'APT 复检失败'
+  audit=$(dpkg --audit) || vpn_apt_error 'dpkg 复检失败'
+  [[ -z $audit ]] || vpn_apt_error '仍有未配置或不完整的软件包'
+  echo 'APT 依赖修复完成，dpkg 复检通过。'
+}
+
+aliyun_prerequisites() {
+  detect_debian_version
+  bigecho "阿里云 ECS 当前运行内核 $(uname -r)，沿用现有 APT 源，保留内核和 GRUB 启动设置。"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get -o Acquire::Retries=2 update || vpn_apt_error '更新现有 APT 索引失败'
+  apt-get -o DPkg::Lock::Timeout=120 --no-remove -y --no-install-recommends install \
+    ca-certificates curl wget iproute2 kmod || vpn_apt_error '安装基础工具失败'
+  if [[ ! -c /dev/ppp ]]; then
+    modprobe ppp_generic 2>/dev/null || :
+    if command -v udevadm >/dev/null; then udevadm settle --timeout=5 || :; fi
+  fi
+  if [[ ! -c /dev/ppp ]] && ! grep -Eq '^[[:space:]]*108[[:space:]]+ppp$' /proc/devices; then
+    echo "运行内核：$(uname -r)；已安装内核如下。"
+    dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\n' 'linux-image-*' 2>/dev/null
+    exiterr '当前运行内核未提供 PPP。请先核对 ECS 启动项和可用内核。未更换内核或重启。'
+  fi
+  echo 'PPP 检查通过。'
+}
+
 update_apt_cache() {
   bigecho "Installing packages required for setup..."
   export DEBIAN_FRONTEND=noninteractive
-  # apt-get update 已在 upxtom 中执行，此处跳过重复更新
+  # 软件源索引已在前面更新。
 }
 
 install_setup_pkgs() {
@@ -519,36 +584,36 @@ detect_ip() {
 
 install_vpn_pkgs() {
   bigecho "Installing packages required for setup and VPN..."
-  p1=libcurl4-nss-dev
-  [ "$os_ver" = "trixiesid" ] && p1=libcurl4-gnutls-dev
-  if [ "$DEBIAN_VERSION" = "12" ] || [ "$DEBIAN_VERSION" = "13" ]; then
-    if apt-cache show libcurl4-gnutls-dev >/dev/null 2>&1; then
-      p1=libcurl4-gnutls-dev
-    fi
+  local p
+  local packages=(wget dnsutils openssl iptables iproute2 gawk net-tools
+    libnss3-dev libnspr4-dev pkg-config libpam0g-dev libcap-ng-dev libcap-ng-utils
+    libselinux1-dev flex bison gcc make libnss3-tools libcrypt-dev build-essential
+    linux-libc-dev libevent-dev libsystemd-dev uuid-runtime ppp xl2tpd)
+  # 复用已安装的 libcurl 开发包，避免 APT 选择卸载其它开发环境。
+  if ! pkg-config --exists libcurl 2>/dev/null; then
+    local curl_dev=libcurl4-gnutls-dev
+    for p in libcurl4-gnutls-dev libcurl4-openssl-dev libcurl4-nss-dev; do
+      if [[ $(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null) == installed ]]; then
+        curl_dev=$p
+        break
+      fi
+    done
+    packages+=("$curl_dev")
   fi
-
-  # 将基础工具包与 VPN 编译依赖合并为一次 apt-get 调用，减少 apt 开销
-  extra_pkgs=""
-  if [ "$os_type" = "debian" ] && { [ "$DEBIAN_VERSION" = "12" ] || [ "$DEBIAN_VERSION" = "13" ]; }; then
-    extra_pkgs="rsyslog"
+  if [[ $os_type == debian && ( $DEBIAN_VERSION == 12 || $DEBIAN_VERSION == 13 ) ]]; then
+    packages+=(rsyslog)
   fi
-  (
-    set -x
-    apt-get -yqq install \
-      wget dnsutils openssl iptables iproute2 gawk net-tools \
-      libnss3-dev libnspr4-dev pkg-config \
-      libpam0g-dev libcap-ng-dev libcap-ng-utils libselinux1-dev \
-      $p1 flex bison gcc make libnss3-tools libcrypt-dev build-essential linux-libc-dev \
-      libevent-dev libsystemd-dev uuid-runtime ppp xl2tpd \
-      $extra_pkgs >/dev/null
-  ) || exiterr2
+  # 包安装的进度和首个错误必须显示在终端，便于定位下载及安装失败。
+  apt-get -o DPkg::Lock::Timeout=120 -o Acquire::Retries=2 -y --no-remove install \
+    "${packages[@]}" || vpn_apt_error 'VPN 依赖包安装失败'
+  apt-get check || vpn_apt_error '安装后依赖复检失败'
 }
 
 install_fail2ban() {
   bigecho "Installing Fail2Ban to protect SSH..."
   (
     set -x
-    apt-get -yqq install fail2ban >/dev/null
+    apt-get -y --no-remove install fail2ban
   ) || echo "警告: Fail2Ban安装失败"
 }
 
@@ -633,7 +698,7 @@ check_libreswan() {
       && printf '%s\n%s' "4.15" "$apt_ver" | sort -C -V 2>/dev/null; then
       bigecho "apt 源提供 Libreswan $apt_ver，直接安装（跳过编译）..."
       export DEBIAN_FRONTEND=noninteractive
-      if apt-get install -y libreswan >/dev/null 2>&1; then
+      if apt-get --no-remove install -y libreswan; then
         # apt 包安装路径为 /usr/sbin/ipsec，创建软链接到脚本期望路径
         mkdir -p /usr/local/sbin
         ln -sf /usr/sbin/ipsec /usr/local/sbin/ipsec 2>/dev/null || true
@@ -758,7 +823,7 @@ swan_build_only() {
     libcap-ng-utils libselinux1-dev flex bison libevent-dev libsystemd-dev uuid-runtime)
   if ! pkg-config --exists libcurl 2>/dev/null; then packages+=(libcurl4-gnutls-dev); fi
   bigecho "检查编译依赖（沿用当前 APT 源）..."
-  wait_for_apt
+  vpn_apt_repair
   apt-get -y --no-remove --no-install-recommends install "${packages[@]}" || exiterr2
   get_libreswan
   install_libreswan
@@ -942,7 +1007,11 @@ update_iptables() {
   if [ "$ipt_flag" = 1 ]; then
     service fail2ban stop >/dev/null 2>&1
     iptables-save > "$IPT_FILE.old-$SYS_DT"
-    $ipi 1 -p udp --dport 1701 -m policy --dir in --pol none -j ACCEPT
+    if [[ $ALIYUN_MODE == 1 ]]; then
+      $ipi 1 -p udp --dport 1701 -m policy --dir in --pol none -j DROP || exiterr '保护 L2TP 端口失败。'
+    else
+      $ipi 1 -p udp --dport 1701 -m policy --dir in --pol none -j ACCEPT
+    fi
     $ipi 2 -m conntrack --ctstate INVALID -j DROP
     $ipi 3 -m conntrack --ctstate "$res" -j ACCEPT
     $ipi 4 -p udp -m multiport --dports 500,4500,1701 -j ACCEPT
@@ -956,7 +1025,12 @@ update_iptables() {
     $ipf 5 -i "$NET_IFACE" -d "$XAUTH_NET" -m conntrack --ctstate "$res" -j ACCEPT
     $ipf 6 -s "$XAUTH_NET" -o "$NET_IFACE" -j ACCEPT
     $ipf 7 -s "$XAUTH_NET" -o ppp+ -j ACCEPT
-    iptables -A FORWARD -j DROP
+    if [[ $ALIYUN_MODE == 1 ]]; then
+      $ipf 1 -i ppp+ -d 100.100.100.200/32 -j DROP || exiterr '保护 ECS 元数据地址失败。'
+      $ipf 1 -s "$XAUTH_NET" -d 100.100.100.200/32 -j DROP || exiterr '保护 ECS 元数据地址失败。'
+    else
+      iptables -A FORWARD -j DROP
+    fi
     $ipp -s "$XAUTH_NET" -o "$NET_IFACE" -m policy --dir out --pol none -j MASQUERADE
     $ipp -s "$L2TP_NET" -o "$NET_IFACE" -j MASQUERADE
     echo "# Modified by VPN script" > "$IPT_FILE"
@@ -1120,6 +1194,15 @@ EOF
 }
 
 show_vpn_info() {
+  if [[ $ALIYUN_MODE == 1 ]]; then
+    if ! systemctl is-active --quiet ipsec || ! systemctl is-active --quiet xl2tpd; then
+      journalctl -u ipsec -u xl2tpd -n 35 --no-pager >&2
+      exiterr 'IPsec 或 xl2tpd 未启动，未重启服务器。'
+    fi
+    echo "IPsec 和 xl2tpd 服务已启动。公网 IP $public_ip，网卡 $NET_IFACE。请用客户端实际连接验证。"
+    echo "用户名、密码和预共享密钥沿用脚本顶部设置。阿里云模式不会自动重启。"
+    return 0
+  fi
 cat <<EOF
 
 ================================================
@@ -1157,8 +1240,13 @@ vpnsetup() {
   check_root
   check_vz
   check_lxc
-  install_essential_tools  # 预安装必要工具并执行远程脚本
-  upxtom
+  vpn_apt_repair
+  if [[ $ALIYUN_MODE == 1 ]]; then
+    aliyun_prerequisites
+  else
+    install_essential_tools
+    upxtom
+  fi
   check_os
   check_iface
   check_creds
@@ -1167,7 +1255,8 @@ vpnsetup() {
   check_client_name
   check_subnets
   check_iptables
-  disable_firewall
+  if [[ $ALIYUN_MODE != 1 ]]; then disable_firewall; fi
+  vpn_apt_repair
   check_libreswan
   start_setup
   wait_for_apt
@@ -1191,13 +1280,23 @@ vpnsetup() {
 
 # 解析参数
 ALIYUN_MODE=0
-if [ "$1" = "aliyun" ]; then
-  ALIYUN_MODE=1
-  echo "启用阿里云模式：不更换APT源"
-fi
-
-if [[ ${1:-} == --build-only ]]; then
-  swan_build_only
-  exit $?
+case "${1:-}" in
+  --repair-apt)
+    check_root
+    vpn_apt_repair
+    exit 0 ;;
+  --build-only)
+    swan_build_only
+    exit $? ;;
+  aliyun) ALIYUN_MODE=1 ;;
+  '')
+    if grep -Eiq 'Alibaba|Aliyun' /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name 2>/dev/null; then
+      ALIYUN_MODE=1
+    fi ;;
+  *) exiterr "用法：bash $0 [aliyun|--repair-apt|--build-only]" ;;
+esac
+if [[ $ALIYUN_MODE == 1 ]]; then
+  echo '阿里云模式：保留原有软件源和现有内核，不主动修改 GRUB 默认启动项，不自动重启。'
+  echo '请在安全组中将 UDP 500/4500 限制在可信客户端来源，勿向公网开放 UDP 1701。'
 fi
 vpnsetup "$@"
