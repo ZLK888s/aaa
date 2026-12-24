@@ -1,9 +1,9 @@
 #!/bin/bash
-# 修复版本的IPsec/L2TP VPN安装脚本
-# 支持 Debian 11、12 与 13（trixie）
-# 阿里云：bash 1DBAL-Debian13.sh aliyun
-# 只检查并修复依赖：bash 1DBAL-Debian13.sh --repair-apt
-
+# ECS-LITE-1
+if [[ -f $0 ]] && LC_ALL=C /usr/bin/grep -qU $'\r$' -- "$0"; then /usr/bin/sed -bi 's/\r$//' -- "$0" && exec /bin/bash "$0" "$@"; exit 1; fi # CRLF
+# 阿里云 ECS，Debian 12 L2TP/IPsec。用 bash 1DBAL-Debian13.sh 直接安装。
+# --repair-apt 仅修复包管理。--build-only 仅修复依赖并构建 Libreswan。
+# 这三个值非常容易猜到，务必先在 ECS 安全组限制来源 IP。
 YOUR_IPSEC_PSK='1'
 YOUR_USERNAME='1'
 YOUR_PASSWORD='1'
@@ -18,32 +18,91 @@ exiterr2() { exiterr "'apt-get install' failed."; }
 conf_bk() { /bin/cp -f "$1" "$1.old-$SYS_DT" 2>/dev/null; }
 bigecho() { echo "## $1"; }
 
-# 预安装必要工具
-install_essential_tools() {
-  bigecho "预安装必要工具..."
-  export DEBIAN_FRONTEND=noninteractive
-  
-  # 更新包列表（如果可能的话）
-  apt-get update >/dev/null 2>&1 || true
-  
-  # 检查并安装wget和curl
-  if ! command -v wget >/dev/null 2>&1; then
-    apt-get install -y wget >/dev/null 2>&1 || exiterr "无法安装wget"
+# 安装器互斥锁。只限制本脚本启动的耗时任务，不修改 SSH 或其他服务的配额。
+vpn_lock() {
+  exec 8>/run/1dbal-vpn-install.lock || exiterr '无法创建安装锁。'
+  flock -n 8 || exiterr '已有安装任务运行，请不要重复启动。'
+}
+
+vpn_check_disk() {
+  local path=$1 minimum=$2 free
+  free=$(LC_ALL=C df -Pk -- "$path" | awk 'NR==2 {print int($4/1024)}')
+  [[ $free =~ ^[0-9]+$ ]] || exiterr "无法读取 $path 的剩余空间。"
+  (( free >= minimum )) || exiterr "$path 只剩 $free MiB，安装前至少需 $minimum MiB。已停止，请先核查磁盘。"
+}
+
+vpn_memory() {
+  local available
+  available=$(awk '$1=="MemAvailable:" {print int($2/1024); exit}' /proc/meminfo)
+  [[ $available =~ ^[0-9]+$ ]] || { echo '无法读取可用内存。' >&2; return 1; }
+  if (( available < 384 )); then
+    echo "可用内存仅 $available MiB，低于安装保护线 384 MiB。已停止，请先释放内存或升级实例。" >&2
+    return 1
   fi
-  
-  if ! command -v curl >/dev/null 2>&1; then
-    apt-get install -y curl >/dev/null 2>&1 || exiterr "无法安装curl"
+  printf '%s\n' "$available"
+}
+
+vpn_limited() {
+  local available high ceiling=0
+  available=$(vpn_memory) || return 1
+  high=$((available / 2))
+  (( high <= 512 )) || high=512
+  local limits=(--property=CPUQuota=50% "--property=MemoryHigh=${high}M")
+  if [[ $1 == apt-get || $1 == dpkg ]]; then
+    # Debian 12 mkinitramfs 在可复现构建模式下不强制启用所有压缩线程。
+    local -x SOURCE_DATE_EPOCH
+    SOURCE_DATE_EPOCH=$(date +%s) || return 1
   fi
-  
-  if wget -q -T 10 -O /tmp/ip.sh https://ip1.ipip.sh/ip.sh 2>/dev/null; then
-    chmod +x /tmp/ip.sh
-    bash /tmp/ip.sh >/dev/null 2>&1
-    rm -f /tmp/ip.sh
-  elif curl -s -m 10 -o /tmp/ip.sh https://ip1.ipip.sh/ip.sh 2>/dev/null; then
-    chmod +x /tmp/ip.sh
-    bash /tmp/ip.sh >/dev/null 2>&1
-    rm -f /tmp/ip.sh
+  # 硬上限只给解包和编译，避免主动中断 dpkg 和内核包配置。
+  if [[ $1 == make || $1 == tar ]]; then
+    ceiling=$((available * 2 / 3))
+    (( ceiling <= 768 )) || ceiling=768
+    limits+=("--property=MemoryMax=${ceiling}M")
   fi
+  # scope 同步继承原目录、终端及环境。先在子进程中核对实际配额，再执行命令。
+  systemd-run --quiet --scope --description="ECS VPN installer - $1" "${limits[@]}" -- /usr/bin/nice -n 15 /usr/bin/ionice -c 2 -n 7 \
+    /bin/bash -c '
+      fail_limit() { echo "系统未应用资源限制，已停止安装。" >&2; exit 125; }
+      high=$1; ceiling=$2; shift 2
+      group=$(awk -F: '\''$1=="0" {print $3; exit}'\'' /proc/self/cgroup)
+      [[ $group == /* ]] || fail_limit
+      dir=/sys/fs/cgroup$group
+      read -r quota period < "$dir/cpu.max" || fail_limit
+      [[ $quota =~ ^[0-9]+$ && $period =~ ^[0-9]+$ ]] && (( quota > 0 && quota * 2 <= period )) || fail_limit
+      read -r value < "$dir/memory.high" || fail_limit
+      [[ $value == "$((high * 1048576))" ]] || fail_limit
+      if (( ceiling > 0 )); then
+        read -r value < "$dir/memory.max" || fail_limit
+        [[ $value == "$((ceiling * 1048576))" ]] || fail_limit
+      fi
+      exec "$@"
+    ' vpn-guard "$high" "$ceiling" "$@"
+}
+
+vpn_resources_init() {
+  local util available
+  for util in flock systemd-run nice ionice; do
+    command -v "$util" >/dev/null || exiterr "缺少 $util，无法启用资源保护。"
+  done
+  vpn_lock
+  [[ -d /run/systemd/system && -r /sys/fs/cgroup/cgroup.controllers ]] ||
+    exiterr '需要 systemd 和 cgroup v2 才能限制资源，未启动安装。'
+  vpn_check_disk / 1024
+  vpn_check_disk /var 512
+  vpn_check_disk /boot 160
+  available=$(vpn_memory) || exit 1
+  export DEBIAN_FRONTEND=noninteractive DPKG_DEB_THREADS_MAX=1 MAKEFLAGS=-j1
+  export XZ_DEFAULTS=-T1 ZSTD_NBTHREADS=1 NEEDRESTART_MODE=l
+  vpn_limited /bin/true || exiterr '无法在资源限制下运行，未启动安装。'
+  # 只读检查，若上次启动的日志未保留，则不作结论。
+  local clues
+  clues=$(journalctl -k -b -1 -n 500 --no-pager -o cat 2>/dev/null |
+    grep -Ei 'out of memory|oom-kill|killed process|I/O error|EXT4-fs error|kernel panic' | tail -n 5)
+  if [[ -n $clues ]]; then
+    echo "上次启动末尾的相关内核记录（仅供排查）" >&2
+    echo "$clues" >&2
+  fi
+  bigecho "可用内存 $available MiB。包管理和编译最多占半个 CPU 核心，内存按当前可用量动态限流。"
 }
 
 # 检测Debian版本
@@ -67,208 +126,27 @@ detect_debian_version() {
   case $DEBIAN_VERSION in
     11)
       DEBIAN_CODENAME="bullseye"
-      KERNEL_PACKAGE="linux-image-amd64"
       ;;
     12)
       DEBIAN_CODENAME="bookworm"
-      # AWS/云环境的 cloud 内核（linux-image-cloud-amd64）禁用了 CONFIG_PPP，
-      # L2TP VPN 依赖 PPP，必须使用包含 PPP 支持的标准内核
-      KERNEL_PACKAGE="linux-image-amd64"
       ;;
     13 | trixie)
       DEBIAN_VERSION=13
       DEBIAN_CODENAME="trixie"
-      KERNEL_PACKAGE="linux-image-amd64"
       ;;
     *)
       if printf '%s' "$DEBIAN_VERSION" | grep -Eq '^[0-9]+$' && [ "$DEBIAN_VERSION" -ge 13 ] 2>/dev/null; then
         echo "警告: 未测试的 Debian 主版本: $DEBIAN_VERSION，按 trixie/13 系列处理..."
         DEBIAN_CODENAME="trixie"
-        KERNEL_PACKAGE="linux-image-amd64"
         DEBIAN_VERSION=13
       else
         echo "警告: 未测试的Debian版本: $DEBIAN_VERSION，尝试作为Debian 12处理..."
         DEBIAN_CODENAME="bookworm"
-        KERNEL_PACKAGE="linux-image-amd64"
         DEBIAN_VERSION=12
       fi
       ;;
   esac
   echo "检测到Debian版本: $DEBIAN_VERSION ($DEBIAN_CODENAME)"
-}
-
-upxtom(){
-  detect_debian_version
-  
-  if [ "$ALIYUN_MODE" != "1" ]; then
-    # 默认模式：换源
-    # 备份当前的 sources.list
-    if [ -f /etc/apt/sources.list ]; then
-      cp /etc/apt/sources.list /etc/apt/sources.list.bak || echo "警告: 无法备份 /etc/apt/sources.list"
-    fi
-    
-    # 根据Debian版本配置相应的APT源
-    echo "配置 $DEBIAN_CODENAME APT源..."
-    
-    if [ "$DEBIAN_VERSION" = "11" ]; then
-      # Debian 11 (bullseye) 源配置 - 不包含有问题的backports
-      cat > /etc/apt/sources.list <<'EOF'
-deb http://mirrors.xtom.jp/debian bullseye main contrib non-free
-deb http://mirrors.xtom.jp/debian bullseye-updates main contrib non-free
-deb http://mirrors.xtom.jp/debian-security bullseye-security main contrib non-free
-EOF
-    elif [ "$DEBIAN_VERSION" = "12" ]; then
-      # Debian 12 (bookworm) 源配置 - non-free-firmware 为 bookworm 新增的独立组件
-      echo -e "deb http://mirrors.xtom.jp/debian bookworm main contrib non-free non-free-firmware\n\
-deb http://mirrors.xtom.jp/debian bookworm-updates main contrib non-free non-free-firmware\n\
-deb http://mirrors.xtom.jp/debian bookworm-backports main contrib non-free non-free-firmware\n\
-deb http://mirrors.xtom.jp/debian-security bookworm-security main contrib non-free non-free-firmware" > /etc/apt/sources.list
-    elif [ "$DEBIAN_VERSION" = "13" ]; then
-      # Debian 13 (trixie) 与 bookworm 相同组件布局
-      echo -e "deb http://mirrors.xtom.jp/debian trixie main contrib non-free non-free-firmware\n\
-deb http://mirrors.xtom.jp/debian trixie-updates main contrib non-free non-free-firmware\n\
-deb http://mirrors.xtom.jp/debian trixie-backports main contrib non-free non-free-firmware\n\
-deb http://mirrors.xtom.jp/debian-security trixie-security main contrib non-free non-free-firmware" > /etc/apt/sources.list
-    else
-      # 默认使用 Debian 12 配置
-      echo -e "deb http://mirrors.xtom.jp/debian bookworm main contrib non-free non-free-firmware\n\
-deb http://mirrors.xtom.jp/debian bookworm-updates main contrib non-free non-free-firmware\n\
-deb http://mirrors.xtom.jp/debian bookworm-backports main contrib non-free non-free-firmware\n\
-deb http://mirrors.xtom.jp/debian-security bookworm-security main contrib non-free non-free-firmware" > /etc/apt/sources.list
-    fi
-    
-    # 显示新的 sources.list 内容
-    cat /etc/apt/sources.list
-  else
-    echo "阿里云模式：不更换APT源，使用现有源..."
-  fi
-  
-  # 更新 APT 包列表
-  apt-get update || {
-    if [ "$ALIYUN_MODE" != "1" ]; then
-      echo "主源更新失败，尝试使用官方源..."
-      if [ "$DEBIAN_VERSION" = "11" ]; then
-        cat > /etc/apt/sources.list <<'EOF'
-deb http://deb.debian.org/debian bullseye main contrib non-free
-deb http://deb.debian.org/debian bullseye-updates main contrib non-free
-deb http://security.debian.org/debian-security bullseye-security main contrib non-free
-EOF
-      elif [ "$DEBIAN_VERSION" = "13" ]; then
-        cat > /etc/apt/sources.list <<'EOF'
-deb http://deb.debian.org/debian trixie main contrib non-free non-free-firmware
-deb http://deb.debian.org/debian trixie-updates main contrib non-free non-free-firmware
-deb http://deb.debian.org/debian trixie-backports main contrib non-free non-free-firmware
-deb http://security.debian.org/debian-security trixie-security main contrib non-free non-free-firmware
-EOF
-      else
-        cat > /etc/apt/sources.list <<'EOF'
-deb http://deb.debian.org/debian bookworm main contrib non-free non-free-firmware
-deb http://deb.debian.org/debian bookworm-updates main contrib non-free non-free-firmware
-deb http://deb.debian.org/debian bookworm-backports main contrib non-free non-free-firmware
-deb http://security.debian.org/debian-security bookworm-security main contrib non-free non-free-firmware
-EOF
-      fi
-    fi
-    apt-get update || exiterr "apt-get update 失败"
-  }
-  
-  # 安装内核（12/13：云镜像常见 cloud 内核无 PPP，与 bookworm 相同处理）
-  if [ "$DEBIAN_VERSION" = "12" ] || [ "$DEBIAN_VERSION" = "13" ]; then
-    # 安装含 PPP 支持的标准内核（cloud 内核禁用了 CONFIG_PPP，L2TP VPN 无法使用）
-    apt-get --no-remove install -y "$KERNEL_PACKAGE" || vpn_apt_error "内核安装失败，停止后续操作"
-    vpn_apt_repair
-
-    # 移除 cloud 内核：cloud 内核禁用了 PPP，若同时存在 GRUB 会优先引导 cloud
-    echo "移除 cloud 内核以确保标准内核优先引导..."
-    apt-get remove -y linux-image-cloud-amd64 2>/dev/null || true
-    dpkg -l 'linux-image-*-cloud-amd64' 2>/dev/null \
-      | awk '/^ii/{print $2}' \
-      | xargs -r apt-get remove -y 2>/dev/null || true
-
-    echo "确保 GRUB 配置更新并设置默认内核..."
-    # 动态获取已安装的标准内核版本，按名称指定 GRUB 默认项
-    # 避免用位置索引（cloud 内核存在时 index 0 指向 cloud 而非标准内核）
-    std_kver=$(dpkg -l 'linux-image-*-amd64' 2>/dev/null \
-      | awk '/^ii/{print $2}' | grep -v cloud | grep -v 'linux-image-amd64$' \
-      | sed 's/linux-image-//' | sort -V | tail -n1)
-    if [ -n "$std_kver" ]; then
-      grub_entry="Advanced options for Debian GNU/Linux>Debian GNU/Linux, with Linux $std_kver"
-      sed -i "s|^GRUB_DEFAULT=.*|GRUB_DEFAULT=\"$grub_entry\"|" /etc/default/grub
-    else
-      sed -i 's/^GRUB_DEFAULT=.*/GRUB_DEFAULT=0/' /etc/default/grub
-    fi
-    update-grub || echo "警告: GRUB更新失败"
-
-    # 如果当前仍在 cloud 内核下运行，需要重启才能进入标准内核
-    if uname -r | grep -q 'cloud'; then
-      SCRIPT_ABS=$(readlink -f "$0" 2>/dev/null || echo "/root/DBAL.sh")
-      ALIYUN_ARG=""
-      [ "$ALIYUN_MODE" = "1" ] && ALIYUN_ARG="aliyun"
-
-      # 用 rc.local 实现开机续装，比 systemd 服务更可靠（无超时限制）
-      touch /var/lib/.vpn-install-continue
-      if [ ! -f /etc/rc.local ]; then
-        echo '#!/bin/sh' > /etc/rc.local
-      fi
-      chmod +x /etc/rc.local
-      # 移除旧的 exit 0，追加续装逻辑后再加回
-      sed -i '/^exit 0/d' /etc/rc.local
-      cat >> /etc/rc.local <<RCEOF
-
-# VPN install continuation (one-time, auto-removes on run)
-if [ -f /var/lib/.vpn-install-continue ]; then
-  rm -f /var/lib/.vpn-install-continue
-  nohup bash $SCRIPT_ABS $ALIYUN_ARG >> /var/log/vpn-install.log 2>&1 &
-fi
-exit 0
-RCEOF
-
-      echo ""
-      echo "================================================"
-      echo "内核已切换为标准内核，cloud 内核已移除。"
-      echo "已配置开机自动续装任务，重启后将自动继续 VPN 安装。"
-      echo "可用以下命令查看安装进度（重启后执行）："
-      echo "  tail -f /var/log/vpn-install.log"
-      echo "================================================"
-      echo "系统将在 5 秒后自动重启..."
-      sleep 5
-      reboot
-      exit 0
-    fi
-  else
-    # Debian 11 使用通用内核包
-    apt-get --no-remove install linux-image-amd64 -y || vpn_apt_error "内核安装失败，停止后续操作"
-    if command -v update-grub >/dev/null 2>&1; then
-      update-grub || echo "警告: GRUB更新失败"
-    fi
-  fi
-}
-
-disable_firewall() {
-  bigecho "检测并禁用已安装的防火墙服务..."
-
-  # 停用 firewalld
-  if systemctl list-unit-files 2>/dev/null | grep -q '^firewalld.service'; then
-    bigecho "禁用 firewalld..."
-    systemctl stop firewalld >/dev/null 2>&1
-    systemctl disable firewalld >/dev/null 2>&1
-    systemctl mask firewalld >/dev/null 2>&1
-  fi
-
-  # 停用 ufw
-  if command -v ufw >/dev/null 2>&1; then
-    bigecho "禁用 ufw..."
-    ufw disable >/dev/null 2>&1
-    systemctl stop ufw >/dev/null 2>&1
-    systemctl disable ufw >/dev/null 2>&1
-  fi
-
-  # 停用 iptables-persistent 的自动加载
-  if systemctl list-unit-files 2>/dev/null | grep -q 'netfilter-persistent.service'; then
-    bigecho "禁用 netfilter-persistent..."
-    systemctl stop netfilter-persistent >/dev/null 2>&1
-    systemctl disable netfilter-persistent >/dev/null 2>&1
-  fi
 }
 
 check_ip() {
@@ -305,6 +183,7 @@ EOF
 
 check_os() {
   os_type=$(lsb_release -si 2>/dev/null)
+  # shellcheck source=/dev/null
   [ -z "$os_type" ] && [ -f /etc/os-release ] && os_type=$(. /etc/os-release && printf '%s' "$ID")
   case $os_type in
     [Uu]buntu)
@@ -353,16 +232,6 @@ check_iface() {
     fi
   fi
 
-  # 原有检测逻辑
-  if ! command -v route >/dev/null 2>&1 && ! command -v ip >/dev/null 2>&1; then
-    wait_for_apt
-    export DEBIAN_FRONTEND=noninteractive
-    (
-      set -x
-      apt-get -yqq update || apt-get -yqq update
-      apt-get -yqq install iproute2 >/dev/null
-    )
-  fi
   def_iface=$(route 2>/dev/null | grep -m 1 '^default' | grep -o '[^ ]*$')
   [ -z "$def_iface" ] && def_iface=$(ip -4 route list 0/0 2>/dev/null | grep -m 1 -Po '(?<=dev )(\S+)')
   def_state=$(cat "/sys/class/net/$def_iface/operstate" 2>/dev/null)
@@ -498,7 +367,13 @@ vpn_apt_repair() {
   wait_for_apt
   bigecho '检查 APT 依赖与未完成的 dpkg 配置...'
   audit=$(dpkg --audit) || vpn_apt_error "无法读取 dpkg 状态"
-  if check=$(apt-get "${opts[@]}" check 2>&1) && [[ -z $audit ]]; then
+  local result=0
+  check=$(vpn_limited apt-get "${opts[@]}" check 2>&1) || result=$?
+  if (( result != 0 && result != 100 )); then
+    echo "$check" >&2
+    exiterr "APT 检查无法正常执行，已停止。"
+  fi
+  if (( result == 0 )) && [[ -z $audit ]]; then
     echo 'APT 依赖正常，dpkg 没有未完成的配置。'
     return 0
   fi
@@ -506,9 +381,9 @@ vpn_apt_repair() {
   df -h / /boot
   # 仅在 dpkg 明确提示中断时先处理它。缺依赖时，交由 APT 先补齐软件包。
   if [[ $check == *"dpkg was interrupted"* ]]; then
-    dpkg --configure -a || echo '仍有未配置项，接下来用 APT 模拟修复。' >&2
+    vpn_limited dpkg --configure -a || echo '仍有未配置项，接下来用 APT 模拟修复。' >&2
   fi
-  if ! plan=$(apt-get "${opts[@]}" -s --fix-broken install 2>&1); then
+  if ! plan=$(vpn_limited apt-get "${opts[@]}" -s --fix-broken install 2>&1); then
     echo "$plan" >&2
     vpn_apt_error 'APT 无法制定修复方案'
   fi
@@ -517,9 +392,9 @@ vpn_apt_repair() {
     exiterr '修复方案要求移除软件包，未执行。请先检查依赖关系。'
   fi
   bigecho '仅补齐依赖，不进行全系统升级。内核包生成 initramfs 时请等待。'
-  apt-get "${opts[@]}" --no-remove -y --fix-broken install || vpn_apt_error '补装依赖失败'
-  dpkg --configure -a || vpn_apt_error 'dpkg 配置未完成'
-  apt-get "${opts[@]}" check || vpn_apt_error 'APT 复检失败'
+  vpn_limited apt-get "${opts[@]}" --no-remove -y --fix-broken install || vpn_apt_error '补装依赖失败'
+  vpn_limited dpkg --configure -a || vpn_apt_error 'dpkg 配置未完成'
+  vpn_limited apt-get "${opts[@]}" check || vpn_apt_error 'APT 复检失败'
   audit=$(dpkg --audit) || vpn_apt_error 'dpkg 复检失败'
   [[ -z $audit ]] || vpn_apt_error '仍有未配置或不完整的软件包'
   echo 'APT 依赖修复完成，dpkg 复检通过。'
@@ -529,8 +404,8 @@ aliyun_prerequisites() {
   detect_debian_version
   bigecho "阿里云 ECS 当前运行内核 $(uname -r)，沿用现有 APT 源，保留内核和 GRUB 启动设置。"
   export DEBIAN_FRONTEND=noninteractive
-  apt-get -o Acquire::Retries=2 update || vpn_apt_error '更新现有 APT 索引失败'
-  apt-get -o DPkg::Lock::Timeout=120 --no-remove -y --no-install-recommends install \
+  vpn_limited apt-get -o Acquire::Retries=2 update || vpn_apt_error '更新现有 APT 索引失败'
+  vpn_limited apt-get -o DPkg::Lock::Timeout=120 --no-remove -y --no-install-recommends install \
     ca-certificates curl wget iproute2 kmod || vpn_apt_error '安装基础工具失败'
   if [[ ! -c /dev/ppp ]]; then
     modprobe ppp_generic 2>/dev/null || :
@@ -585,35 +460,39 @@ detect_ip() {
 install_vpn_pkgs() {
   bigecho "Installing packages required for setup and VPN..."
   local p
-  local packages=(wget dnsutils openssl iptables iproute2 gawk net-tools
-    libnss3-dev libnspr4-dev pkg-config libpam0g-dev libcap-ng-dev libcap-ng-utils
-    libselinux1-dev flex bison gcc make libnss3-tools libcrypt-dev build-essential
-    linux-libc-dev libevent-dev libsystemd-dev uuid-runtime ppp xl2tpd)
-  # 复用已安装的 libcurl 开发包，避免 APT 选择卸载其它开发环境。
-  if ! pkg-config --exists libcurl 2>/dev/null; then
-    local curl_dev=libcurl4-gnutls-dev
-    for p in libcurl4-gnutls-dev libcurl4-openssl-dev libcurl4-nss-dev; do
-      if [[ $(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null) == installed ]]; then
-        curl_dev=$p
-        break
-      fi
-    done
-    packages+=("$curl_dev")
+  local packages=(wget dnsutils openssl iptables iproute2 gawk net-tools libnss3-tools
+    uuid-runtime ppp xl2tpd)
+  # 已安装或使用发行版的 Libreswan 时跳过工具链和开发包。
+  if [[ $check_result == 0 ]]; then
+    packages+=(libnss3-dev libnspr4-dev pkg-config libpam0g-dev libcap-ng-dev libcap-ng-utils
+      libselinux1-dev flex bison gcc make libcrypt-dev build-essential linux-libc-dev
+      libevent-dev libsystemd-dev)
+    # 复用已安装的 libcurl 开发包，避免 APT 选择卸载其它开发环境。
+    if ! pkg-config --exists libcurl 2>/dev/null; then
+      local curl_dev=libcurl4-gnutls-dev
+      for p in libcurl4-gnutls-dev libcurl4-openssl-dev libcurl4-nss-dev; do
+        if [[ $(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null) == installed ]]; then
+          curl_dev=$p
+          break
+        fi
+      done
+      packages+=("$curl_dev")
+    fi
   fi
   if [[ $os_type == debian && ( $DEBIAN_VERSION == 12 || $DEBIAN_VERSION == 13 ) ]]; then
     packages+=(rsyslog)
   fi
   # 包安装的进度和首个错误必须显示在终端，便于定位下载及安装失败。
-  apt-get -o DPkg::Lock::Timeout=120 -o Acquire::Retries=2 -y --no-remove install \
+  vpn_limited apt-get -o DPkg::Lock::Timeout=120 -o Acquire::Retries=2 -y --no-remove --no-install-recommends install \
     "${packages[@]}" || vpn_apt_error 'VPN 依赖包安装失败'
-  apt-get check || vpn_apt_error '安装后依赖复检失败'
+  vpn_limited apt-get check || vpn_apt_error '安装后依赖复检失败'
 }
 
 install_fail2ban() {
   bigecho "Installing Fail2Ban to protect SSH..."
   (
     set -x
-    apt-get -y --no-remove install fail2ban
+    vpn_limited apt-get -y --no-remove install fail2ban
   ) || echo "警告: Fail2Ban安装失败"
 }
 
@@ -650,30 +529,8 @@ get_helper_scripts() {
   fi
 }
 
-get_swan_ver() {
-  SWAN_VER=5.0
-  base_url="https://github.com/hwdsl2/vpn-extras/releases/download/v1.0.0"
-  swan_ver_url="$base_url/v1-$os_type-$os_ver-swanver"
-  swan_ver_latest=$(wget -t 2 -T 10 -qO- "$swan_ver_url" 2>/dev/null | head -n 1)
-  [ -z "$swan_ver_latest" ] && swan_ver_latest=$(curl -m 10 -fsL "$swan_ver_url" 2>/dev/null | head -n 1)
-  if printf '%s' "$swan_ver_latest" | grep -Eq '^([3-9]|[1-9][0-9]{1,2})(\.([0-9]|[1-9][0-9]{1,2})){1,2}$'; then
-    SWAN_VER="$swan_ver_latest"
-  fi
-  if [ -n "$VPN_SWAN_VER" ]; then
-    if ! printf '%s\n%s' "4.15" "$VPN_SWAN_VER" | sort -C -V \
-      || ! printf '%s\n%s' "$VPN_SWAN_VER" "$SWAN_VER" | sort -C -V; then
-cat 1>&2 <<EOF
-Error: Libreswan version '$VPN_SWAN_VER' is not supported.
-       This script can install Libreswan 4.15+ or $SWAN_VER.
-EOF
-      exit 1
-    else
-      SWAN_VER="$VPN_SWAN_VER"
-    fi
-  fi
-}
-
 check_libreswan() {
+  SWAN_VER=5.4.2
   check_result=0
   ipsec_ver=$(/usr/local/sbin/ipsec --version 2>/dev/null)
   swan_ver_old=$(printf '%s' "$ipsec_ver" | sed -e 's/.*Libreswan U\?//' -e 's/\( (\|\/K\).*//')
@@ -683,28 +540,26 @@ check_libreswan() {
     check_result=1
     return 0
   fi
-  get_swan_ver
   if [ -s "$ipsec_bin" ] && [ "$swan_ver_old" = "$SWAN_VER" ]; then
     touch "$ipsec_bin"
   fi
   [ "$swan_ver_old" = "$SWAN_VER" ] && check_result=1
 
-  # 优先从 apt 安装（bookworm/trixie-backports 或主仓库通常有较新版本），避免耗时编译
+  # APT 候选版本满足要求时可直接安装，避免耗时编译。
   # 仅在尚未安装时尝试
   if [ "$check_result" = 0 ]; then
-    apt_ver=$(apt-cache policy libreswan 2>/dev/null \
-      | awk '/Candidate:/{print $2}' | cut -d: -f2 | cut -d- -f1)
+    local policy apt_ver
+    policy=$(LC_ALL=C vpn_limited apt-cache policy libreswan) || exiterr "未能读取 Libreswan 候选版本。"
+    apt_ver=$(awk '/Candidate:/{print $2}' <<< "$policy" | cut -d: -f2 | cut -d- -f1)
     if [ -n "$apt_ver" ] && [ "$apt_ver" != "(none)" ] \
       && printf '%s\n%s' "4.15" "$apt_ver" | sort -C -V 2>/dev/null; then
       bigecho "apt 源提供 Libreswan $apt_ver，直接安装（跳过编译）..."
       export DEBIAN_FRONTEND=noninteractive
-      if apt-get --no-remove install -y libreswan; then
-        # apt 包安装路径为 /usr/sbin/ipsec，创建软链接到脚本期望路径
-        mkdir -p /usr/local/sbin
-        ln -sf /usr/sbin/ipsec /usr/local/sbin/ipsec 2>/dev/null || true
-        check_result=1
-        bigecho "Libreswan $apt_ver 安装完成（来自 apt）"
-      fi
+      vpn_limited apt-get --no-remove --no-install-recommends install -y libreswan ||
+        vpn_apt_error '安装发行版 Libreswan 失败'
+      [[ -x /usr/sbin/ipsec ]] || exiterr '发行版 Libreswan 缺少 ipsec 命令。'
+      check_result=1
+      bigecho "Libreswan $apt_ver 安装完成（来自 apt）"
     fi
   fi
 }
@@ -734,7 +589,7 @@ get_libreswan() {
         *) echo "$url 的 5.4.2 源码包校验失败。" >> "$SWAN_BUILD_LOG"; continue ;;
       esac
     fi
-    if tar -xzf "$archive" -C "$SWAN_BUILD_DIR" >>"$SWAN_BUILD_LOG" 2>&1 &&
+    if vpn_limited tar -xzf "$archive" -C "$SWAN_BUILD_DIR" >>"$SWAN_BUILD_LOG" 2>&1 &&
        [[ -f "$SWAN_BUILD_DIR/libreswan-$SWAN_VER/Makefile" ]]; then
       return 0
     fi
@@ -784,6 +639,7 @@ EOF
 
 install_libreswan() {
   [[ $check_result == 0 ]] || return 0
+  vpn_check_disk /opt/src 512
   local src="$SWAN_BUILD_DIR/libreswan-$SWAN_VER" version
   cd "$src" || swan_error '进入源码目录'
   pkg-config --modversion nss >> "$SWAN_BUILD_LOG" 2>&1 || swan_error '检查 libnss3-dev'
@@ -795,10 +651,10 @@ install_libreswan() {
     echo '--- make -j1 base ---'
   } >> "$SWAN_BUILD_LOG"
   bigecho "正在单任务编译 Libreswan $SWAN_VER，可在另一终端查看 tail -f $SWAN_BUILD_LOG"
-  make -j1 base >> "$SWAN_BUILD_LOG" 2>&1 || swan_error '编译'
+  vpn_limited make -j1 base >> "$SWAN_BUILD_LOG" 2>&1 || swan_error '编译'
   bigecho '正在安装 Libreswan...'
   echo '--- make -j1 install-base ---' >> "$SWAN_BUILD_LOG"
-  make -j1 install-base >> "$SWAN_BUILD_LOG" 2>&1 || swan_error '安装'
+  vpn_limited make -j1 install-base >> "$SWAN_BUILD_LOG" 2>&1 || swan_error '安装'
   version=$(/usr/local/sbin/ipsec --version 2>>"$SWAN_BUILD_LOG") || swan_error '运行版本检查'
   printf '%s\n' "$version" >> "$SWAN_BUILD_LOG"
   [[ $version == *Libreswan* && $version == *"$SWAN_VER"* ]] || swan_error '核对版本'
@@ -824,7 +680,7 @@ swan_build_only() {
   if ! pkg-config --exists libcurl 2>/dev/null; then packages+=(libcurl4-gnutls-dev); fi
   bigecho "检查编译依赖（沿用当前 APT 源）..."
   vpn_apt_repair
-  apt-get -y --no-remove --no-install-recommends install "${packages[@]}" || exiterr2
+  vpn_limited apt-get -y --no-remove --no-install-recommends install "${packages[@]}" || exiterr2
   get_libreswan
   install_libreswan
   echo '本次只安装了 Libreswan，未执行后续 L2TP 配置，也不会重启服务器。'
@@ -1194,46 +1050,13 @@ EOF
 }
 
 show_vpn_info() {
-  if [[ $ALIYUN_MODE == 1 ]]; then
-    if ! systemctl is-active --quiet ipsec || ! systemctl is-active --quiet xl2tpd; then
-      journalctl -u ipsec -u xl2tpd -n 35 --no-pager >&2
-      exiterr 'IPsec 或 xl2tpd 未启动，未重启服务器。'
-    fi
-    echo "IPsec 和 xl2tpd 服务已启动。公网 IP $public_ip，网卡 $NET_IFACE。请用客户端实际连接验证。"
-    echo "用户名、密码和预共享密钥沿用脚本顶部设置。阿里云模式不会自动重启。"
-    return 0
+  if ! systemctl is-active --quiet ipsec || ! systemctl is-active --quiet xl2tpd; then
+    journalctl -u ipsec -u xl2tpd -n 35 --no-pager >&2
+    exiterr 'IPsec 或 xl2tpd 未启动，未重启服务器。'
   fi
-cat <<EOF
-
-================================================
-VPN服务器安装完成！
-
-服务器IP: $public_ip
-IPsec PSK: $VPN_IPSEC_PSK
-用户名: $VPN_USER
-密码: $VPN_PASSWORD
-
-网络接口: $NET_IFACE
-Debian版本: $DEBIAN_VERSION ($DEBIAN_CODENAME)
-
-重要提示：
-1. 请记录以上VPN连接信息
-2. 系统将在5秒后自动重启以确保所有配置生效
-3. 重启后VPN服务将自动启动
-
-================================================
-EOF
-  
-  if [ ! -e /dev/ppp ]; then
-cat <<'EOF'
-警告: 检测到容器环境，可能需要额外配置
-================================================
-EOF
-  fi
-  
-  echo "系统将在5秒后重启..."
-  sleep 5
-  reboot
+  echo "IPsec 和 xl2tpd 服务已启动。公网 IP $public_ip，网卡 $NET_IFACE。请用客户端实际连接验证。"
+  echo "用户名、密码和预共享密钥沿用脚本顶部设置。阿里云模式不会自动重启。"
+  return 0
 }
 
 vpnsetup() {
@@ -1241,12 +1064,7 @@ vpnsetup() {
   check_vz
   check_lxc
   vpn_apt_repair
-  if [[ $ALIYUN_MODE == 1 ]]; then
-    aliyun_prerequisites
-  else
-    install_essential_tools
-    upxtom
-  fi
+  aliyun_prerequisites
   check_os
   check_iface
   check_creds
@@ -1255,8 +1073,6 @@ vpnsetup() {
   check_client_name
   check_subnets
   check_iptables
-  if [[ $ALIYUN_MODE != 1 ]]; then disable_firewall; fi
-  vpn_apt_repair
   check_libreswan
   start_setup
   wait_for_apt
@@ -1279,24 +1095,19 @@ vpnsetup() {
 }
 
 # 解析参数
-ALIYUN_MODE=0
+ALIYUN_MODE=1
 case "${1:-}" in
-  --repair-apt)
-    check_root
-    vpn_apt_repair
-    exit 0 ;;
-  --build-only)
-    swan_build_only
-    exit $? ;;
-  aliyun) ALIYUN_MODE=1 ;;
-  '')
-    if grep -Eiq 'Alibaba|Aliyun' /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name 2>/dev/null; then
-      ALIYUN_MODE=1
-    fi ;;
-  *) exiterr "用法：bash $0 [aliyun|--repair-apt|--build-only]" ;;
+  ''|aliyun|alyun|--repair-apt|--build-only) ;;
+  *) exiterr "用法：bash $0" ;;
 esac
-if [[ $ALIYUN_MODE == 1 ]]; then
-  echo '阿里云模式：保留原有软件源和现有内核，不主动修改 GRUB 默认启动项，不自动重启。'
-  echo '请在安全组中将 UDP 500/4500 限制在可信客户端来源，勿向公网开放 UDP 1701。'
-fi
-vpnsetup "$@"
+(( $# <= 1 )) || exiterr "用法：bash $0"
+check_root
+echo '默认阿里云模式。不换源，不主动更换或删除内核，不关闭防火墙，不自动重启。'
+echo '若存在未完成的内核依赖，APT 可能补装对应内核并更新启动文件。'
+echo '请先在安全组把 UDP 500/4500 限制到可信客户端 IP，勿对公网开放 UDP 1701。'
+vpn_resources_init
+case "${1:-}" in
+  --repair-apt) vpn_apt_repair ;;
+  --build-only) swan_build_only ;;
+  *) vpnsetup ;;
+esac
