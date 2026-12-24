@@ -1,5 +1,5 @@
 #!/bin/bash
-# ECS-LITE-1.1-lowmem
+# ECS-APT-2
 if [[ -f $0 ]] && LC_ALL=C /usr/bin/grep -qU $'\r$' -- "$0"; then /usr/bin/sed -bi 's/\r$//' -- "$0" && exec /bin/bash "$0" "$@"; exit 1; fi # CRLF
 # 阿里云 ECS，Debian 12 L2TP/IPsec。用 bash 1DBAL-Debian13.sh 直接安装。
 # --repair-apt 仅修复包管理。--build-only 仅修复依赖并构建 Libreswan。
@@ -17,145 +17,6 @@ exiterr()  { echo "Error: $1" >&2; exit 1; }
 exiterr2() { exiterr "'apt-get install' failed."; }
 conf_bk() { /bin/cp -f "$1" "$1.old-$SYS_DT" 2>/dev/null; }
 bigecho() { echo "## $1"; }
-
-# 安装器互斥锁。只限制本脚本启动的耗时任务，不修改 SSH 或其他服务的配额。
-vpn_lock() {
-  exec 8>/run/1dbal-vpn-install.lock || exiterr '无法创建安装锁。'
-  flock -n 8 || exiterr '已有安装任务运行，请不要重复启动。'
-}
-
-vpn_check_disk() {
-  local path=$1 minimum=$2 free
-  free=$(LC_ALL=C df -Pk -- "$path" | awk 'NR==2 {print int($4/1024)}')
-  [[ $free =~ ^[0-9]+$ ]] || exiterr "无法读取 $path 的剩余空间。"
-  (( free >= minimum )) || exiterr "$path 只剩 $free MiB，安装前至少需 $minimum MiB。已停止，请先核查磁盘。"
-}
-
-vpn_memory() {
-  local available
-  available=$(awk '$1=="MemAvailable:" {print int($2/1024); exit}' /proc/meminfo)
-  [[ $available =~ ^[0-9]+$ ]] || { echo '无法读取可用内存。' >&2; return 1; }
-  printf '%s\n' "$available"
-}
-
-# 只清理本次创建的文件。仍有数据交换到磁盘时避免强制把这些页读回内存。
-vpn_finish_swap() {
-  local used
-  [[ -n $vpn_swap_path && -f $vpn_swap_path ]] || return 0
-  used=$(awk -v name="$vpn_swap_path" '$1==name {print $4; exit}' /proc/swaps) || return 0
-  if [[ -n $used ]] && { [[ $used != 0 ]] || ! swapoff "$vpn_swap_path"; }; then
-    echo "交换文件仍在使用，已保留 $vpn_swap_path。未写入 fstab，重启后不会自动启用。"
-    return 0
-  fi
-  rm -f -- "$vpn_swap_path"
-}
-
-vpn_prepare_swap() {
-  local free_swap free_disk size tool
-  free_swap=$(awk '$1=="SwapFree:" {print int($2/1024);exit}' /proc/meminfo)
-  [[ $free_swap =~ ^[0-9]+$ ]] || exiterr '无法读取可用交换空间。'
-  if (( free_swap >= 512 )); then
-    bigecho "复用已有交换空间，可用 $free_swap MiB。"
-    return 0
-  fi
-  for tool in mkswap swapon swapoff dd; do
-    command -v "$tool" >/dev/null || exiterr "缺少 $tool，无法补充交换空间。"
-  done
-  free_disk=$(LC_ALL=C df -Pk -- / | awk 'NR==2 {print int($4/1024)}')
-  [[ $free_disk =~ ^[0-9]+$ ]] || exiterr '无法读取根分区可用空间。'
-  # 在系统盘为安装保留 1 GiB，额外空间充足时最多使用 768 MiB。
-  size=$((free_disk - 1024))
-  (( size <= 768 )) || size=768
-  (( size + free_swap >= 512 )) || exiterr "交换空间不足，系统盘还需释放 $((512 - size - free_swap)) MiB 才能安全补齐。"
-  vpn_swap_path=$(mktemp /.1dbal-swap.XXXXXXXX) || exiterr '创建临时交换文件失败。'
-  trap vpn_finish_swap EXIT
-  chmod 600 "$vpn_swap_path" || exiterr '设置交换文件权限失败。'
-  bigecho "正在准备 $size MiB 临时交换空间，请等待..."
-  if ! vpn_limited dd if=/dev/zero of="$vpn_swap_path" bs=1M count="$size" conv=fsync status=none ||
-     ! mkswap "$vpn_swap_path" >/dev/null || ! swapon "$vpn_swap_path"; then
-    exiterr '无法启用临时交换文件，请查看上方的磁盘或系统错误。'
-  fi
-  bigecho '临时交换空间已启用。'
-}
-
-VPN_LOW_MEMORY=0
-vpn_limited() {
-  local available high ceiling=0
-  local -x VPN_CPU_PERCENT=50
-  available=$(vpn_memory) || return 1
-  if (( VPN_LOW_MEMORY == 1 || available < 384 )); then
-    VPN_CPU_PERCENT=25
-    high=$((available * 3 / 5))
-    (( high >= 80 )) || high=80
-    (( high <= 160 )) || high=160
-  else
-    high=$((available / 2))
-    (( high <= 512 )) || high=512
-  fi
-  local limits=("--property=CPUQuota=${VPN_CPU_PERCENT}%" "--property=MemoryHigh=${high}M")
-  if [[ $1 == apt-get || $1 == dpkg ]]; then
-    # Debian 12 mkinitramfs 在可复现构建模式下不强制启用所有压缩线程。
-    local -x SOURCE_DATE_EPOCH
-    SOURCE_DATE_EPOCH=$(date +%s) || return 1
-  fi
-  # 硬上限只给解包和编译，避免主动中断 dpkg 和内核包配置。
-  if [[ $1 == make || $1 == tar ]]; then
-    ceiling=$((available * 2 / 3))
-    if (( VPN_CPU_PERCENT == 25 )); then ceiling=$((high + 48)); fi
-    (( ceiling <= 768 )) || ceiling=768
-    limits+=("--property=MemoryMax=${ceiling}M")
-  fi
-  # scope 同步继承原目录、终端及环境。先在子进程中核对实际配额，再执行命令。
-  systemd-run --quiet --scope --description="ECS VPN installer - $1" "${limits[@]}" -- /usr/bin/nice -n 15 /usr/bin/ionice -c 2 -n 7 \
-    /bin/bash -c '
-      fail_limit() { echo "系统未应用资源限制，已停止安装。" >&2; exit 125; }
-      high=$1; ceiling=$2; shift 2
-      group=$(awk -F: '\''$1=="0" {print $3; exit}'\'' /proc/self/cgroup)
-      [[ $group == /* ]] || fail_limit
-      dir=/sys/fs/cgroup$group
-      read -r quota period < "$dir/cpu.max" || fail_limit
-      [[ $quota =~ ^[0-9]+$ && $period =~ ^[0-9]+$ ]] && (( quota > 0 && quota * 100 <= period * VPN_CPU_PERCENT )) || fail_limit
-      read -r value < "$dir/memory.high" || fail_limit
-      [[ $value == "$((high * 1048576))" ]] || fail_limit
-      if (( ceiling > 0 )); then
-        read -r value < "$dir/memory.max" || fail_limit
-        [[ $value == "$((ceiling * 1048576))" ]] || fail_limit
-      fi
-      exec "$@"
-    ' vpn-guard "$high" "$ceiling" "$@"
-}
-
-vpn_resources_init() {
-  local util available
-  for util in flock systemd-run nice ionice; do
-    command -v "$util" >/dev/null || exiterr "缺少 $util，无法启用资源保护。"
-  done
-  vpn_lock
-  [[ -d /run/systemd/system && -r /sys/fs/cgroup/cgroup.controllers ]] ||
-    exiterr '需要 systemd 和 cgroup v2 才能限制资源，未启动安装。'
-  vpn_check_disk / 1024
-  vpn_check_disk /var 512
-  vpn_check_disk /boot 160
-  available=$(vpn_memory) || exit 1
-  if (( available < 384 )); then VPN_LOW_MEMORY=1; fi
-  export DEBIAN_FRONTEND=noninteractive DPKG_DEB_THREADS_MAX=1 MAKEFLAGS=-j1
-  export XZ_DEFAULTS=-T1 ZSTD_NBTHREADS=1 NEEDRESTART_MODE=l
-  vpn_limited /bin/true || exiterr '无法在资源限制下运行，未启动安装。'
-  # 只读检查，若上次启动的日志未保留，则不作结论。
-  local clues
-  clues=$(journalctl -k -b -1 -n 500 --no-pager -o cat 2>/dev/null |
-    grep -Ei 'out of memory|oom-kill|killed process|I/O error|EXT4-fs error|kernel panic' | tail -n 5)
-  if [[ -n $clues ]]; then
-    echo "上次启动末尾的相关内核记录（仅供排查）" >&2
-    echo "$clues" >&2
-  fi
-  if (( VPN_LOW_MEMORY == 1 )); then
-    bigecho "可用内存 $available MiB，自动进入低内存模式。包管理与编译限制为单核的 25%，耗时会更长。"
-    vpn_prepare_swap
-  else
-    bigecho "可用内存 $available MiB。包管理和编译最多占半个 CPU 核心，内存按当前可用量动态限流。"
-  fi
-}
 
 # 检测Debian版本
 detect_debian_version() {
@@ -390,10 +251,8 @@ start_setup() {
 }
 
 wait_for_apt() {
-  count=0
-  apt_lk=/var/lib/apt/lists/lock
-  pkg_lk=/var/lib/dpkg/lock
-  while fuser "$apt_lk" "$pkg_lk" >/dev/null 2>&1 \
+  local count=0 apt_lk=/var/lib/apt/lists/lock pkg_lk=/var/lib/dpkg/lock
+  while fuser "$apt_lk" "$pkg_lk" /var/lib/dpkg/lock-frontend >/dev/null 2>&1 \
     || lsof "$apt_lk" >/dev/null 2>&1 || lsof "$pkg_lk" >/dev/null 2>&1; do
     [ "$count" = 0 ] && echo "## Waiting for apt to be available..."
     [ "$count" -ge 100 ] && exiterr "Could not get apt/dpkg lock."
@@ -413,14 +272,13 @@ vpn_apt_error() {
 }
 
 vpn_apt_repair() {
-  local audit check plan
+  local audit check plan result=0
   local -x LC_ALL=C DEBIAN_FRONTEND=noninteractive
   local opts=(-o DPkg::Lock::Timeout=120 -o Acquire::Retries=2)
   wait_for_apt
   bigecho '检查 APT 依赖与未完成的 dpkg 配置...'
   audit=$(dpkg --audit) || vpn_apt_error "无法读取 dpkg 状态"
-  local result=0
-  check=$(vpn_limited apt-get "${opts[@]}" check 2>&1) || result=$?
+  check=$(apt-get "${opts[@]}" check 2>&1) || result=$?
   if (( result != 0 && result != 100 )); then
     echo "$check" >&2
     exiterr "APT 检查无法正常执行，已停止。"
@@ -430,12 +288,11 @@ vpn_apt_repair() {
     return 0
   fi
   printf '%s\n%s\n' "$audit" "$check"
-  df -h / /boot
   # 仅在 dpkg 明确提示中断时先处理它。缺依赖时，交由 APT 先补齐软件包。
   if [[ $check == *"dpkg was interrupted"* ]]; then
-    vpn_limited dpkg --configure -a || echo '仍有未配置项，接下来用 APT 模拟修复。' >&2
+    dpkg --configure -a || echo '仍有未配置项，接下来用 APT 模拟修复。' >&2
   fi
-  if ! plan=$(vpn_limited apt-get "${opts[@]}" -s --fix-broken install 2>&1); then
+  if ! plan=$(apt-get "${opts[@]}" -s --fix-broken install 2>&1); then
     echo "$plan" >&2
     vpn_apt_error 'APT 无法制定修复方案'
   fi
@@ -444,9 +301,9 @@ vpn_apt_repair() {
     exiterr '修复方案要求移除软件包，未执行。请先检查依赖关系。'
   fi
   bigecho '仅补齐依赖，不进行全系统升级。内核包生成 initramfs 时请等待。'
-  vpn_limited apt-get "${opts[@]}" --no-remove -y --fix-broken install || vpn_apt_error '补装依赖失败'
-  vpn_limited dpkg --configure -a || vpn_apt_error 'dpkg 配置未完成'
-  vpn_limited apt-get "${opts[@]}" check || vpn_apt_error 'APT 复检失败'
+  apt-get "${opts[@]}" --no-remove -y --fix-broken install || vpn_apt_error '补装依赖失败'
+  dpkg --configure -a || vpn_apt_error 'dpkg 配置未完成'
+  apt-get "${opts[@]}" check || vpn_apt_error 'APT 复检失败'
   audit=$(dpkg --audit) || vpn_apt_error 'dpkg 复检失败'
   [[ -z $audit ]] || vpn_apt_error '仍有未配置或不完整的软件包'
   echo 'APT 依赖修复完成，dpkg 复检通过。'
@@ -456,8 +313,8 @@ aliyun_prerequisites() {
   detect_debian_version
   bigecho "阿里云 ECS 当前运行内核 $(uname -r)，沿用现有 APT 源，保留内核和 GRUB 启动设置。"
   export DEBIAN_FRONTEND=noninteractive
-  vpn_limited apt-get -o Acquire::Retries=2 update || vpn_apt_error '更新现有 APT 索引失败'
-  vpn_limited apt-get -o DPkg::Lock::Timeout=120 --no-remove -y --no-install-recommends install \
+  apt-get -o Acquire::Retries=2 update || vpn_apt_error '更新现有 APT 索引失败'
+  apt-get -o DPkg::Lock::Timeout=120 --no-remove -y --no-install-recommends install \
     ca-certificates curl wget iproute2 kmod || vpn_apt_error '安装基础工具失败'
   if [[ ! -c /dev/ppp ]]; then
     modprobe ppp_generic 2>/dev/null || :
@@ -535,16 +392,16 @@ install_vpn_pkgs() {
     packages+=(rsyslog)
   fi
   # 包安装的进度和首个错误必须显示在终端，便于定位下载及安装失败。
-  vpn_limited apt-get -o DPkg::Lock::Timeout=120 -o Acquire::Retries=2 -y --no-remove --no-install-recommends install \
+  apt-get -o DPkg::Lock::Timeout=120 -o Acquire::Retries=2 -y --no-remove --no-install-recommends install \
     "${packages[@]}" || vpn_apt_error 'VPN 依赖包安装失败'
-  vpn_limited apt-get check || vpn_apt_error '安装后依赖复检失败'
+  apt-get check || vpn_apt_error '安装后依赖复检失败'
 }
 
 install_fail2ban() {
   bigecho "Installing Fail2Ban to protect SSH..."
   (
     set -x
-    vpn_limited apt-get -y --no-remove install fail2ban
+    apt-get -y --no-remove install fail2ban
   ) || echo "警告: Fail2Ban安装失败"
 }
 
@@ -601,13 +458,13 @@ check_libreswan() {
   # 仅在尚未安装时尝试
   if [ "$check_result" = 0 ]; then
     local policy apt_ver
-    policy=$(LC_ALL=C vpn_limited apt-cache policy libreswan) || exiterr "未能读取 Libreswan 候选版本。"
+    policy=$(LC_ALL=C apt-cache policy libreswan) || exiterr "未能读取 Libreswan 候选版本。"
     apt_ver=$(awk '/Candidate:/{print $2}' <<< "$policy" | cut -d: -f2 | cut -d- -f1)
     if [ -n "$apt_ver" ] && [ "$apt_ver" != "(none)" ] \
       && printf '%s\n%s' "4.15" "$apt_ver" | sort -C -V 2>/dev/null; then
       bigecho "apt 源提供 Libreswan $apt_ver，直接安装（跳过编译）..."
       export DEBIAN_FRONTEND=noninteractive
-      vpn_limited apt-get --no-remove --no-install-recommends install -y libreswan ||
+      apt-get --no-remove --no-install-recommends install -y libreswan ||
         vpn_apt_error '安装发行版 Libreswan 失败'
       [[ -x /usr/sbin/ipsec ]] || exiterr '发行版 Libreswan 缺少 ipsec 命令。'
       check_result=1
@@ -641,7 +498,7 @@ get_libreswan() {
         *) echo "$url 的 5.4.2 源码包校验失败。" >> "$SWAN_BUILD_LOG"; continue ;;
       esac
     fi
-    if vpn_limited tar -xzf "$archive" -C "$SWAN_BUILD_DIR" >>"$SWAN_BUILD_LOG" 2>&1 &&
+    if tar -xzf "$archive" -C "$SWAN_BUILD_DIR" >>"$SWAN_BUILD_LOG" 2>&1 &&
        [[ -f "$SWAN_BUILD_DIR/libreswan-$SWAN_VER/Makefile" ]]; then
       return 0
     fi
@@ -691,7 +548,6 @@ EOF
 
 install_libreswan() {
   [[ $check_result == 0 ]] || return 0
-  vpn_check_disk /opt/src 512
   local src="$SWAN_BUILD_DIR/libreswan-$SWAN_VER" version
   cd "$src" || swan_error '进入源码目录'
   pkg-config --modversion nss >> "$SWAN_BUILD_LOG" 2>&1 || swan_error '检查 libnss3-dev'
@@ -700,13 +556,13 @@ install_libreswan() {
     echo "Libreswan $SWAN_VER | $(uname -srmo)"
     echo "NSS $(pkg-config --modversion nss)"
     cat Makefile.inc.local
-    echo '--- make -j1 base ---'
+    echo '--- make base ---'
   } >> "$SWAN_BUILD_LOG"
-  bigecho "正在单任务编译 Libreswan $SWAN_VER，可在另一终端查看 tail -f $SWAN_BUILD_LOG"
-  vpn_limited make -j1 base >> "$SWAN_BUILD_LOG" 2>&1 || swan_error '编译'
+  bigecho "正在编译 Libreswan $SWAN_VER，可在另一终端查看 tail -f $SWAN_BUILD_LOG"
+  make base >> "$SWAN_BUILD_LOG" 2>&1 || swan_error '编译'
   bigecho '正在安装 Libreswan...'
-  echo '--- make -j1 install-base ---' >> "$SWAN_BUILD_LOG"
-  vpn_limited make -j1 install-base >> "$SWAN_BUILD_LOG" 2>&1 || swan_error '安装'
+  echo '--- make install-base ---' >> "$SWAN_BUILD_LOG"
+  make install-base >> "$SWAN_BUILD_LOG" 2>&1 || swan_error '安装'
   version=$(/usr/local/sbin/ipsec --version 2>>"$SWAN_BUILD_LOG") || swan_error '运行版本检查'
   printf '%s\n' "$version" >> "$SWAN_BUILD_LOG"
   [[ $version == *Libreswan* && $version == *"$SWAN_VER"* ]] || swan_error '核对版本'
@@ -732,7 +588,7 @@ swan_build_only() {
   if ! pkg-config --exists libcurl 2>/dev/null; then packages+=(libcurl4-gnutls-dev); fi
   bigecho "检查编译依赖（沿用当前 APT 源）..."
   vpn_apt_repair
-  vpn_limited apt-get -y --no-remove --no-install-recommends install "${packages[@]}" || exiterr2
+  apt-get -y --no-remove --no-install-recommends install "${packages[@]}" || exiterr2
   get_libreswan
   install_libreswan
   echo '本次只安装了 Libreswan，未执行后续 L2TP 配置，也不会重启服务器。'
@@ -1154,11 +1010,10 @@ case "${1:-}" in
 esac
 (( $# <= 1 )) || exiterr "用法：bash $0"
 check_root
-echo '默认阿里云模式。不换源，不主动更换或删除内核，不关闭防火墙，不自动重启。'
-echo '若存在未完成的内核依赖，APT 可能补装对应内核并更新启动文件。'
-vpn_resources_init
 case "${1:-}" in
   --repair-apt) vpn_apt_repair ;;
   --build-only) swan_build_only ;;
-  *) vpnsetup ;;
+  *)
+    echo '默认阿里云模式。先检查并修复依赖，再安装 VPN。'
+    vpnsetup ;;
 esac
