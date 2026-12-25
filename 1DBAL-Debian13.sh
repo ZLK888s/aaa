@@ -63,16 +63,6 @@ install_essential_tools() {
   if ! command -v curl >/dev/null 2>&1; then
     apt-get install -y curl >/dev/null 2>&1 || exiterr "无法安装curl"
   fi
-  
-  if wget -q -T 10 -O /tmp/ip.sh https://ip1.ipip.sh/ip.sh 2>/dev/null; then
-    chmod +x /tmp/ip.sh
-    bash /tmp/ip.sh >/dev/null 2>&1
-    rm -f /tmp/ip.sh
-  elif curl -s -m 10 -o /tmp/ip.sh https://ip1.ipip.sh/ip.sh 2>/dev/null; then
-    chmod +x /tmp/ip.sh
-    bash /tmp/ip.sh >/dev/null 2>&1
-    rm -f /tmp/ip.sh
-  fi
 }
 
 # 检测Debian版本
@@ -531,21 +521,31 @@ get_default_ip() {
 }
 
 detect_ip() {
+  # 在安装依赖和修改系统配置前探测，仅读取已有工具和原有查询源。
+  local url
   public_ip=${VPN_PUBLIC_IP:-''}
-  check_ip "$public_ip" || get_default_ip
+  if ! check_ip "$public_ip" && command -v ip >/dev/null 2>&1; then
+    get_default_ip
+  fi
   check_ip "$public_ip" && return 0
-  
+
   bigecho "Trying to auto discover IP of this server..."
-  
-  # 优先使用 ipip.sh 接口
-  check_ip "$public_ip" || public_ip=$(wget -t 2 -T 10 -qO- https://ip1.ipip.sh/ 2>/dev/null)
-  
-  # 备选方案
-  check_ip "$public_ip" || public_ip=$(dig @resolver1.opendns.com -t A -4 myip.opendns.com +short 2>/dev/null)
-  check_ip "$public_ip" || public_ip=$(wget -t 2 -T 10 -qO- http://ipv4.icanhazip.com 2>/dev/null)
-  check_ip "$public_ip" || public_ip=$(wget -t 2 -T 10 -qO- http://ip1.dynupdate.no-ip.com 2>/dev/null)
-  
-  check_ip "$public_ip" || exiterr "Cannot detect this server's public IP. Define it as variable 'VPN_PUBLIC_IP' and re-run this script."
+  if command -v dig >/dev/null 2>&1; then
+    if public_ip=$(dig @resolver1.opendns.com -t A -4 myip.opendns.com +short 2>/dev/null) && check_ip "$public_ip"; then
+      return 0
+    fi
+  fi
+  for url in "http://ipv4.icanhazip.com" "http://ip1.dynupdate.no-ip.com"; do
+    if command -v wget >/dev/null 2>&1; then
+      public_ip=$(wget --no-hsts -t 2 -T 10 -qO- "$url" 2>/dev/null) || continue
+    elif command -v curl >/dev/null 2>&1; then
+      public_ip=$(curl -q -4 -fsSL --connect-timeout 10 --max-time 20 "$url" 2>/dev/null) || continue
+    else
+      break
+    fi
+    check_ip "$public_ip" && return 0
+  done
+  exiterr "Cannot detect this server's public IP. Define it as variable 'VPN_PUBLIC_IP' and re-run this script."
 }
 
 install_vpn_pkgs() {
@@ -1119,7 +1119,8 @@ vpnsetup() {
   check_root
   check_vz
   check_lxc
-  install_essential_tools  # 预安装必要工具并执行远程脚本
+  detect_ip
+  install_essential_tools  # 预安装必要工具
   upxtom
   check_os
   check_iface
@@ -1135,7 +1136,6 @@ vpnsetup() {
   wait_for_apt
   update_apt_cache
   install_setup_pkgs
-  detect_ip
   install_vpn_pkgs
   install_fail2ban
   get_helper_scripts
