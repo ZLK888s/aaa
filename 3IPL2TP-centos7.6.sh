@@ -3,7 +3,7 @@
 # 阿里云 CentOS 7 多IP（3-IP）IPsec/L2TP + XAuth VPN 安全加固一键安装脚本
 #
 # 多 IP L2TP/IPsec 与 XAuth，支持多网卡和单网卡多地址。
-# 本文件包含默认凭据，仅限本机管理员保管。支持环境变量覆盖。
+# 无 BBR 版。未提供环境变量时，从交互终端读取 VPN 凭据，密码和 PSK 不回显。
 # 保留系统安全服务，独立使用 HTTPS 软件源，核对公钥并强制验签。
 # 仅在本机安装多 IP 路由、防火墙、定时检查及服务恢复脚本。
 # 公网出口验证会向外部 HTTPS 回显服务查询本机出口 IP。
@@ -12,13 +12,10 @@
 set +x +v
 set -u
 umask 022
-export -n VPN_IPSEC_PSK VPN_USER VPN_PASSWORD YOUR_IPSEC_PSK YOUR_USERNAME YOUR_PASSWORD META_TOKEN
+export -n VPN_IPSEC_PSK VPN_USER VPN_PASSWORD META_TOKEN
 
 # ===================== 用户可修改配置区 =====================
-# 高强度全局统一静态凭据（已由 CSPRNG 随机生成，可通过环境变量 VPN_IPSEC_PSK/VPN_USER/VPN_PASSWORD 覆盖）
-YOUR_IPSEC_PSK='gZh6LJcJ9SoKsYjTiXqhAM5KvC2DWBys'
-YOUR_USERNAME='vpn_scbdivuzu9'
-YOUR_PASSWORD='raHHcQQwzTJacxBqRTbDi4fd'
+# 凭据由 VPN_USER、VPN_PASSWORD、VPN_IPSEC_PSK 或终端提供。请勿把密码和 PSK 写进公开文件。
 
 # 推送给客户端的 DNS（海外机默认 8.8.8.8 / 1.1.1.1，国内机可改为 223.5.5.5 / 119.29.29.29）
 VPN_DNS_SRV1='8.8.8.8'
@@ -222,13 +219,24 @@ check_os() {
 
 check_creds() {
   local LC_ALL=C
-  VPN_IPSEC_PSK="${VPN_IPSEC_PSK:-$YOUR_IPSEC_PSK}"
-  VPN_USER="${VPN_USER:-$YOUR_USERNAME}"
-  VPN_PASSWORD="${VPN_PASSWORD:-$YOUR_PASSWORD}"
-
-  if [ -z "$VPN_IPSEC_PSK" ] || [ -z "$VPN_USER" ] || [ -z "$VPN_PASSWORD" ]; then
-    exiterr "请设置 YOUR_IPSEC_PSK / YOUR_USERNAME / YOUR_PASSWORD。"
+  VPN_USER="${VPN_USER:-}"
+  VPN_PASSWORD="${VPN_PASSWORD:-}"
+  VPN_IPSEC_PSK="${VPN_IPSEC_PSK:-}"
+  if [[ -z "$VPN_USER" || -z "$VPN_PASSWORD" || -z "$VPN_IPSEC_PSK" ]]; then
+    [[ -t 0 ]] || exiterr "非交互运行需预先提供 VPN_USER、VPN_PASSWORD 和 VPN_IPSEC_PSK，未修改系统。"
+    if [[ -z "$VPN_USER" ]]; then
+      IFS= read -r -p 'VPN 用户名> ' VPN_USER || exiterr "未读取到 VPN 用户名"
+    fi
+    if [[ -z "$VPN_PASSWORD" ]]; then
+      IFS= read -r -s -p '新 VPN 密码（至少 10 位）> ' VPN_PASSWORD || exiterr "未读取到 VPN 密码"
+      printf '\n' >&2
+    fi
+    if [[ -z "$VPN_IPSEC_PSK" ]]; then
+      IFS= read -r -s -p '新 IPsec 预共享密钥（至少 12 位）> ' VPN_IPSEC_PSK || exiterr "未读取到预共享密钥"
+      printf '\n' >&2
+    fi
   fi
+  [[ -n "$VPN_USER" && -n "$VPN_PASSWORD" && -n "$VPN_IPSEC_PSK" ]] || exiterr "VPN 凭据不能为空"
   if [ "${#VPN_IPSEC_PSK}" -lt 12 ] || [ "${#VPN_PASSWORD}" -lt 10 ]; then
     exiterr "出于防滥用安全要求，PSK 长度不得少于 12 位，密码不得少于 10 位！"
   fi
@@ -276,21 +284,75 @@ probe_url() {
     --max-time 15 --max-filesize 1048576 "$1" -o /dev/null 2>/dev/null
 }
 
-verified_key() {
-  local name="$1" expected="$2" dest="$3" url
-  shift 3
-  if [ -s "/etc/pki/rpm-gpg/$name" ] && cp -- "/etc/pki/rpm-gpg/$name" "$dest" &&
-     printf '%s  %s\n' "$expected" "$dest" | sha256sum --check --status; then
-    return 0
-  fi
-  for url in "$@"; do
-    if curl -q --proto '=https' --proto-redir '=https' -4 -fsSL \
-       --connect-timeout 5 --max-time 20 --max-filesize 65536 -o "$dest" "$url" &&
-       printf '%s  %s\n' "$expected" "$dest" | sha256sum --check --status; then
-      return 0
-    fi
-  done
-  exiterr "无法取得与预期摘要一致的 $name，停止安装。"
+# 公开 RPM 签名公钥。安装过程无需向外部站点请求公钥。
+prepare_signing_keys() {
+  cat > "$repo_dir/centos.asc" <<'PUBLIC_CENTOS_7_END' || exiterr "无法写入 centos 公钥"
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+Version: GnuPG v1.4.5 (GNU/Linux)
+
+mQINBFOn/0sBEADLDyZ+DQHkcTHDQSE0a0B2iYAEXwpPvs67cJ4tmhe/iMOyVMh9
+Yw/vBIF8scm6T/vPN5fopsKiW9UsAhGKg0epC6y5ed+NAUHTEa6pSOdo7CyFDwtn
+4HF61Esyb4gzPT6QiSr0zvdTtgYBRZjAEPFVu3Dio0oZ5UQZ7fzdZfeixMQ8VMTQ
+4y4x5vik9B+cqmGiq9AW71ixlDYVWasgR093fXiD9NLT4DTtK+KLGYNjJ8eMRqfZ
+Ws7g7C+9aEGHfsGZ/SxLOumx/GfiTloal0dnq8TC7XQ/JuNdB9qjoXzRF+faDUsj
+WuvNSQEqUXW1dzJjBvroEvgTdfCJfRpIgOrc256qvDMp1SxchMFltPlo5mbSMKu1
+x1p4UkAzx543meMlRXOgx2/hnBm6H6L0FsSyDS6P224yF+30eeODD4Ju4BCyQ0jO
+IpUxmUnApo/m0eRelI6TRl7jK6aGqSYUNhFBuFxSPKgKYBpFhVzRM63Jsvib82rY
+438q3sIOUdxZY6pvMOWRkdUVoz7WBExTdx5NtGX4kdW5QtcQHM+2kht6sBnJsvcB
+JYcYIwAUeA5vdRfwLKuZn6SgAUKdgeOtuf+cPR3/E68LZr784SlokiHLtQkfk98j
+NXm6fJjXwJvwiM2IiFyg8aUwEEDX5U+QOCA0wYrgUQ/h8iathvBJKSc9jQARAQAB
+tEJDZW50T1MtNyBLZXkgKENlbnRPUyA3IE9mZmljaWFsIFNpZ25pbmcgS2V5KSA8
+c2VjdXJpdHlAY2VudG9zLm9yZz6JAjUEEwECAB8FAlOn/0sCGwMGCwkIBwMCBBUC
+CAMDFgIBAh4BAheAAAoJECTGqKf0qA61TN0P/2730Th8cM+d1pEON7n0F1YiyxqG
+QzwpC2Fhr2UIsXpi/lWTXIG6AlRvrajjFhw9HktYjlF4oMG032SnI0XPdmrN29lL
+F+ee1ANdyvtkw4mMu2yQweVxU7Ku4oATPBvWRv+6pCQPTOMe5xPG0ZPjPGNiJ0xw
+4Ns+f5Q6Gqm927oHXpylUQEmuHKsCp3dK/kZaxJOXsmq6syY1gbrLj2Anq0iWWP4
+Tq8WMktUrTcc+zQ2pFR7ovEihK0Rvhmk6/N4+4JwAGijfhejxwNX8T6PCuYs5Jiv
+hQvsI9FdIIlTP4XhFZ4N9ndnEwA4AH7tNBsmB3HEbLqUSmu2Rr8hGiT2Plc4Y9AO
+aliW1kOMsZFYrX39krfRk2n2NXvieQJ/lw318gSGR67uckkz2ZekbCEpj/0mnHWD
+3R6V7m95R6UYqjcw++Q5CtZ2tzmxomZTf42IGIKBbSVmIS75WY+cBULUx3PcZYHD
+ZqAbB0Dl4MbdEH61kOI8EbN/TLl1i077r+9LXR1mOnlC3GLD03+XfY8eEBQf7137
+YSMiW5r/5xwQk7xEcKlbZdmUJp3ZDTQBXT06vavvp3jlkqqH9QOE8ViZZ6aKQLqv
+pL+4bs52jzuGwTMT7gOR5MzD+vT0fVS7Xm8MjOxvZgbHsAgzyFGlI1ggUQmU7lu3
+uPNL0eRx4S1G4Jn5
+=OGYX
+-----END PGP PUBLIC KEY BLOCK-----
+PUBLIC_CENTOS_7_END
+  printf '%s  %s\n' '8b48b04b336bd725b9e611c441c65456a4168083c4febc28e88828d8ec14827f' "$repo_dir/centos.asc" | sha256sum --check --status ||
+    exiterr "centos 公钥摘要不匹配，停止安装。"
+  cat > "$repo_dir/epel.asc" <<'PUBLIC_EPEL_7_END' || exiterr "无法写入 epel 公钥"
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+Version: GnuPG v1.4.11 (GNU/Linux)
+
+mQINBFKuaIQBEAC1UphXwMqCAarPUH/ZsOFslabeTVO2pDk5YnO96f+rgZB7xArB
+OSeQk7B90iqSJ85/c72OAn4OXYvT63gfCeXpJs5M7emXkPsNQWWSju99lW+AqSNm
+jYWhmRlLRGl0OO7gIwj776dIXvcMNFlzSPj00N2xAqjMbjlnV2n2abAE5gq6VpqP
+vFXVyfrVa/ualogDVmf6h2t4Rdpifq8qTHsHFU3xpCz+T6/dGWKGQ42ZQfTaLnDM
+jToAsmY0AyevkIbX6iZVtzGvanYpPcWW4X0RDPcpqfFNZk643xI4lsZ+Y2Er9Yu5
+S/8x0ly+tmmIokaE0wwbdUu740YTZjCesroYWiRg5zuQ2xfKxJoV5E+Eh+tYwGDJ
+n6HfWhRgnudRRwvuJ45ztYVtKulKw8QQpd2STWrcQQDJaRWmnMooX/PATTjCBExB
+9dkz38Druvk7IkHMtsIqlkAOQMdsX1d3Tov6BE2XDjIG0zFxLduJGbVwc/6rIc95
+T055j36Ez0HrjxdpTGOOHxRqMK5m9flFbaxxtDnS7w77WqzW7HjFrD0VeTx2vnjj
+GqchHEQpfDpFOzb8LTFhgYidyRNUflQY35WLOzLNV+pV3eQ3Jg11UFwelSNLqfQf
+uFRGc+zcwkNjHh5yPvm9odR1BIfqJ6sKGPGbtPNXo7ERMRypWyRz0zi0twARAQAB
+tChGZWRvcmEgRVBFTCAoNykgPGVwZWxAZmVkb3JhcHJvamVjdC5vcmc+iQI4BBMB
+AgAiBQJSrmiEAhsPBgsJCAcDAgYVCAIJCgsEFgIDAQIeAQIXgAAKCRBqL66iNSxk
+5cfGD/4spqpsTjtDM7qpytKLHKruZtvuWiqt5RfvT9ww9GUUFMZ4ZZGX4nUXg49q
+ixDLayWR8ddG/s5kyOi3C0uX/6inzaYyRg+Bh70brqKUK14F1BrrPi29eaKfG+Gu
+MFtXdBG2a7OtPmw3yuKmq9Epv6B0mP6E5KSdvSRSqJWtGcA6wRS/wDzXJENHp5re
+9Ism3CYydpy0GLRA5wo4fPB5uLdUhLEUDvh2KK//fMjja3o0L+SNz8N0aDZyn5Ax
+CU9RB3EHcTecFgoy5umRj99BZrebR1NO+4gBrivIfdvD4fJNfNBHXwhSH9ACGCNv
+HnXVjHQF9iHWApKkRIeh8Fr2n5dtfJEF7SEX8GbX7FbsWo29kXMrVgNqHNyDnfAB
+VoPubgQdtJZJkVZAkaHrMu8AytwT62Q4eNqmJI1aWbZQNI5jWYqc6RKuCK6/F99q
+thFT9gJO17+yRuL6Uv2/vgzVR1RGdwVLKwlUjGPAjYflpCQwWMAASxiv9uPyYPHc
+ErSrbRG0wjIfAR3vus1OSOx3xZHZpXFfmQTsDP7zVROLzV98R3JwFAxJ4/xqeON4
+vCPFU6OsT3lWQ8w7il5ohY95wmujfr6lk89kEzJdOTzcn7DBbUru33CQMGKZ3Evt
+RjsC7FDbL017qxS+ZVA/HGkyfiu4cpgV8VUnbql5eAZ+1Ll6Dw==
+=hdPa
+-----END PGP PUBLIC KEY BLOCK-----
+PUBLIC_EPEL_7_END
+  printf '%s  %s\n' '028b9accc59bab1d21f2f3f544df5469910581e728a64fd8c411a725a82300c2' "$repo_dir/epel.asc" | sha256sum --check --status ||
+    exiterr "epel 公钥摘要不匹配，停止安装。"
 }
 
 fix_centos7_repos() {
@@ -312,14 +374,7 @@ fix_centos7_repos() {
     fi
   done
   [ -n "$base_mirror" ] && [ -n "$epel_mirror" ] || exiterr "HTTPS 归档源不可用，请检查网络、系统时间及 CA 证书。"
-  verified_key RPM-GPG-KEY-CentOS-7 \
-    8b48b04b336bd725b9e611c441c65456a4168083c4febc28e88828d8ec14827f \
-    "$repo_dir/centos.asc" https://www.centos.org/keys/RPM-GPG-KEY-CentOS-7 \
-    "$base_mirror/os/$arch/RPM-GPG-KEY-CentOS-7"
-  verified_key RPM-GPG-KEY-EPEL-7 \
-    028b9accc59bab1d21f2f3f544df5469910581e728a64fd8c411a725a82300c2 \
-    "$repo_dir/epel.asc" https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-7 \
-    https://download.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-7
+  prepare_signing_keys
   rpm --import "$repo_dir/centos.asc" "$repo_dir/epel.asc" || exiterr "RPM 公钥导入失败"
   cat > "$repo_dir/yum.conf" <<EOF || exiterr "无法创建 yum 配置"
 [main]
