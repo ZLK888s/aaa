@@ -378,7 +378,8 @@ case "$1" in
     current="/boot/vmlinuz-$target"
     [[ "$old" == /boot/vmlinuz-* && -s "$old" && -s "$current" ]]
     ok=0
-    for ((attempt=1;attempt<=30;attempt++)); do
+    deadline=$((SECONDS + 360))
+    while (( SECONDS < deadline )); do
       if systemctl is-active --quiet sshd.service && systemctl is-active --quiet docker.service &&
          [[ -n $(ip -4 route show default) ]] && [[ -s "$dir/containers" ]]; then
         ok=1
@@ -433,7 +434,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/ovpn-bbr-boot confirm
-TimeoutStartSec=240
+TimeoutStartSec=450
 
 [Install]
 WantedBy=multi-user.target
