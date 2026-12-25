@@ -147,6 +147,75 @@ check_env() {
   bigecho "系统检查通过: $(cat /etc/redhat-release 2>/dev/null || true) ($(uname -r))"
 }
 
+# 只使用当前内核已有的 BBR，不更换内核，不触发重启。
+OVPN_BBR_NOTE='未检查'
+OVPN_BBR_SYSCTL=()
+enable_tcp_bbr() {
+  local cc='net.ipv4.tcp_congestion_control' qdisc='net.core.default_qdisc'
+  local idle='net.ipv4.tcp_slow_start_after_idle'
+  local old_cc old_qdisc old_idle available cfg tmp inside
+  cfg=/etc/sysctl.d/99-openvpn-multiip-bbr.conf
+  old_cc=$(sysctl -n "$cc" 2>/dev/null || true)
+  modprobe tcp_bbr >/dev/null 2>&1 || true
+  available=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
+  if [[ " $available " != *" bbr "* ]]; then
+    OVPN_BBR_NOTE="内核 $(uname -r) 未提供 BBR，保持 ${old_cc:-原有算法}"
+    warn "$OVPN_BBR_NOTE"
+    return 0
+  fi
+
+  old_qdisc=$(sysctl -n "$qdisc" 2>/dev/null || true)
+  old_idle=$(sysctl -n "$idle" 2>/dev/null || true)
+  if [[ -z "$old_cc" || -z "$old_qdisc" || -z "$old_idle" ]]; then
+    OVPN_BBR_NOTE='无法读取原 TCP 配置，跳过 BBR'
+    warn "$OVPN_BBR_NOTE"
+    return 0
+  fi
+  modprobe sch_fq >/dev/null 2>&1 || true
+  if ! sysctl -q -w "$qdisc=fq" "$cc=bbr" "$idle=0" >/dev/null 2>&1 ||
+     [[ $(sysctl -n "$cc" 2>/dev/null) != bbr ||
+        $(sysctl -n "$qdisc" 2>/dev/null) != fq ||
+        $(sysctl -n "$idle" 2>/dev/null) != 0 ]]; then
+    OVPN_BBR_NOTE='BBR 配置未通过核验'
+    if sysctl -q -w "$cc=$old_cc" "$qdisc=$old_qdisc" "$idle=$old_idle" >/dev/null 2>&1; then
+      OVPN_BBR_NOTE+='，已恢复原设置'
+    else
+      OVPN_BBR_NOTE+='，恢复未完全成功，请检查 sysctl'
+    fi
+    warn "$OVPN_BBR_NOTE"
+    return 0
+  fi
+
+  OVPN_BBR_NOTE='宿主机 BBR + fq 已开启并核验'
+  if tmp=$(mktemp "$cfg.XXXXXX") &&
+     printf '%s\n' "$qdisc = fq" "$cc = bbr" "$idle = 0" >"$tmp" &&
+     chmod 0644 "$tmp" && mv -fT -- "$tmp" "$cfg"; then
+    OVPN_BBR_NOTE+='，已保存开机配置'
+  else
+    if [[ -n "$tmp" ]]; then rm -f -- "$tmp" || true; fi
+    OVPN_BBR_NOTE+='，未能保存开机配置'
+    warn "$OVPN_BBR_NOTE"
+  fi
+
+  # 部分内核使用全局拥塞算法，不能给这种内核传递容器级参数。
+  inside=$(unshare --net -- sysctl -n "$cc" 2>/dev/null || true)
+  if [[ -n "$inside" && "$inside" != bbr ]] &&
+     unshare --net -- sysctl -q -w "$cc=bbr" >/dev/null 2>&1; then
+    OVPN_BBR_SYSCTL=(--sysctl "$cc=bbr")
+  fi
+  echo "$OVPN_BBR_NOTE"
+}
+
+check_container_bbr() {
+  local current
+  current=$(docker exec "$1" cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true)
+  case "$current" in
+    bbr) echo "$1 TCP 拥塞控制已核验为 bbr" ;;
+    '') echo "$1 没有可单独读取的拥塞控制参数，详见宿主机状态" ;;
+    *) warn "$1 当前拥塞算法为 $current，容器未启用 BBR" ;;
+  esac
+}
+
 ensure_centos7_repos() {
   bigecho "[1/8] 检查并配置 CentOS 7 Vault / EPEL / Docker CE 源..."
   local arch
@@ -1244,6 +1313,7 @@ deploy_containers() {
       --cap-add=NET_ADMIN \
       --device=/dev/net/tun \
       --sysctl net.ipv4.ip_forward=1 \
+      ${OVPN_BBR_SYSCTL[@]+"${OVPN_BBR_SYSCTL[@]}"} \
       ${ipv6_flag[@]+"${ipv6_flag[@]}"} \
       "$OVPN_IMAGE" >/dev/null
   done
@@ -1261,6 +1331,7 @@ deploy_containers() {
   for ((i=0; i<IP_COUNT; i++)); do
     idx=$((i + 1))
     egress=""
+    check_container_bbr "${ARR_CTR_NAME[$i]}"
     for url in "https://api.ipify.org" "https://checkip.amazonaws.com" "https://ipv4.icanhazip.com"; do
       egress=$(docker exec "${ARR_CTR_NAME[$i]}" bash -c "curl -4 -fsS -m 6 '$url' 2>/dev/null || wget -qO- -T 6 '$url' 2>/dev/null" 2>/dev/null | tr -d ' \r\n' || true)
       check_ip "$egress" && break
@@ -1567,6 +1638,7 @@ show_summary() {
   echo "------------------------------------------------------------------------"
   echo " 随时检查 3 容器健康与实测公网出口: ovpn-multiip-status.sh"
   echo " 阿里云安全组需放行入方向:          TCP ${OVPN_PORT}"
+  echo " TCP 拥塞控制  $OVPN_BBR_NOTE"
   echo "========================================================================"
 }
 
@@ -1576,6 +1648,7 @@ main() {
   install_and_start_docker
   load_openvpn_image
   discover_ips
+  enable_tcp_bbr
   write_ovpn_network_scripts
   deploy_containers
   install_watchdogs_and_persistence
