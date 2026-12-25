@@ -149,6 +149,7 @@ check_env() {
 
 # 先检测运行中的内核。只有不支持 BBR 时，才在部署结束后准备新内核。
 OVPN_BBR_NEEDS_KERNEL=0
+OVPN_BBR_TARGET='4.19.91-28.7.al7.x86_64'
 OVPN_BBR_NOTE='未检查'
 OVPN_BBR_SYSCTL=()
 enable_tcp_bbr() {
@@ -160,7 +161,7 @@ enable_tcp_bbr() {
   modprobe tcp_bbr >/dev/null 2>&1 || true
   available=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
   if [[ " $available " != *" bbr "* ]]; then
-    if [[ -n "$available" && -n "$old_cc" ]]; then OVPN_BBR_NEEDS_KERNEL=1; fi
+    if [[ -n "$available" && -n "$old_cc" && "$old_cc" != bbr ]]; then OVPN_BBR_NEEDS_KERNEL=1; fi
     OVPN_BBR_NOTE="内核 $(uname -r) 未提供 BBR，保持 ${old_cc:-原有算法}"
     warn "$OVPN_BBR_NOTE"
     return 0
@@ -223,7 +224,7 @@ stage_bbr_kernel() (
   set -u -o pipefail
   umask 077
   export LC_ALL=C
-  local ver='4.19.91-28.7.al7.x86_64'
+  local ver="$OVPN_BBR_TARGET"
   local pkg="kernel-$ver" new="/boot/vmlinuz-$ver" initrd="/boot/initramfs-$ver.img"
   local base='https://mirrors.aliyun.com/alinux'
   local key_sha='0809a3c485ad9323901cbd01dc9dde09dc10da21dd57272dd8b0d124d1ee6395'
@@ -270,8 +271,8 @@ stage_bbr_kernel() (
        [[ -s "$new" && -s "$initrd" && -x "$helper" ]] &&
        systemctl is-enabled --quiet ovpn-bbr-boot.service &&
        systemctl is-enabled --quiet ovpn-bbr-confirm.service; then
-      echo '本次升级已安排，保留现有试启动项。'
-      exit 0
+      echo '保留已安排的试启动项。'
+      exit 10  # 之前已安排，本次不能再次触发重启
     fi
     fail_stage '存在其他一次性启动项，不覆盖'
   fi
@@ -464,15 +465,54 @@ BBR_CONFIRM
 )
 
 prepare_bbr_upgrade() {
+  OVPN_BBR_REBOOT_READY=0
   if [[ "$OVPN_BBR_NEEDS_KERNEL" != 1 ]]; then return 0; fi
-  bigecho 'VPN 部署完成，最后准备支持 BBR 的内核（不自动重启）'
+  bigecho 'VPN 部署完成，准备 BBR 内核。本次升级核验通过后将自动重启一次'
   if stage_bbr_kernel; then
-    OVPN_BBR_NOTE='新内核已准备，下次重启时自动启用并核验 BBR。当前内核未切换'
+    OVPN_BBR_REBOOT_READY=1
+    OVPN_BBR_NOTE='新内核已准备，完成最后核验后自动重启，开机时启用并检查 BBR'
+  elif [[ $? == 10 ]]; then
+    OVPN_BBR_NOTE='已有待试启动的内核，本次未重复升级或请求重启'
   else
-    OVPN_BBR_NOTE='内核升级未完成，BBR 尚未开启，请核对前面的错误信息'
+    OVPN_BBR_NOTE='内核升级未完成，BBR 尚未开启，不自动重启，请核对前面的错误信息'
     warn "$OVPN_BBR_NOTE"
   fi
 }
+
+# 只允许当前安装流程在输出汇总后请求一次正常重启。开机单元不调用此函数。
+reboot_after_bbr_upgrade() (
+  [[ "$OVPN_BBR_NEEDS_KERNEL" == 1 && "$OVPN_BBR_REBOOT_READY" == 1 ]] || exit 0
+  local dir=/var/lib/ovpn-bbr cfg envfile version current entries title
+  exec 8>/run/ovpn-bbr-stage.lock && flock -n 8 ||
+    { warn '内核升级锁不可用，取消自动重启'; exit 1; }
+  current=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) && [[ -n "$current" ]] ||
+    { warn '无法核实当前拥塞算法，取消自动重启'; exit 1; }
+  if [[ "$current" == bbr ]]; then
+    echo '当前已启用 BBR，无需重启。'
+    exit 0
+  fi
+
+  cfg=/boot/grub2/grub.cfg
+  if [[ -d /sys/firmware/efi ]]; then
+    cfg=$(readlink -e /etc/grub2-efi.cfg) || { warn '无法确认 EFI 启动项，取消自动重启'; exit 1; }
+  fi
+  if ! { version=$(cat "$dir/pending") && [[ "$version" == "$OVPN_BBR_TARGET" ]] &&
+         [[ -s "/boot/vmlinuz-$version" && -s "/boot/initramfs-$version.img" ]] &&
+         [[ $(grubby --default-kernel) == "/boot/vmlinuz-$(uname -r)" ]] &&
+         title=$(awk -F"'" -v v="$version" '/^[[:space:]]*menuentry[[:space:]]/ && index($2,v) && $2 !~ /rescue/ {print $2}' "$cfg") &&
+         [[ -n "$title" && "$title" != *$'\n'* ]] &&
+         envfile=$(readlink -e "$(dirname "$cfg")/grubenv") &&
+         entries=$(grub2-editenv "$envfile" list) &&
+         [[ $(grep '^next_entry=' <<<"$entries") == "next_entry=$title" ]] &&
+         systemctl is-enabled --quiet ovpn-bbr-boot.service &&
+         systemctl is-enabled --quiet ovpn-bbr-confirm.service; }; then
+    warn '试启动项或 BBR 开机服务未通过最终核验，取消自动重启'
+    exit 1
+  fi
+  echo "内核 $version 核验通过，服务器即将重启，SSH 和 VPN 连接将暂时中断。"
+  sync && systemctl --no-block reboot ||
+    { warn '自动重启请求失败，未强制重启，请检查系统日志'; exit 1; }
+)
 
 ensure_centos7_repos() {
   bigecho "[1/8] 检查并配置 CentOS 7 Vault / EPEL / Docker CE 源..."
@@ -1912,6 +1952,7 @@ main() {
   install_watchdogs_and_persistence
   prepare_bbr_upgrade
   show_summary
+  reboot_after_bbr_upgrade
 }
 
 main "$@"
