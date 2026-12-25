@@ -231,84 +231,196 @@ disable_conflicting_firewalls() {
 # ==============================================================================
 # 3. 修复 CentOS 7 EOL YUM 归档源 + EPEL 归档源并安装依赖
 # ==============================================================================
+# 公钥随脚本提供，核对完整文件摘要后再导入。此处没有联网取公钥的步骤。
+install_vpn_signing_keys() (
+  umask 077
+  key_dir=/etc/pki/rpm-gpg
+  mkdir -p "$key_dir" || exit 1
+  stage=$(mktemp -d "$key_dir/.multiip.XXXXXXXX") || exit 1
+  trap 'rm -f -- "$stage/centos.asc" "$stage/epel.asc"; rmdir -- "$stage"' EXIT
+  cat > "$stage/centos.asc" <<'PUBLIC_CENTOS_7_END' || exit 1
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+Version: GnuPG v1.4.5 (GNU/Linux)
+
+mQINBFOn/0sBEADLDyZ+DQHkcTHDQSE0a0B2iYAEXwpPvs67cJ4tmhe/iMOyVMh9
+Yw/vBIF8scm6T/vPN5fopsKiW9UsAhGKg0epC6y5ed+NAUHTEa6pSOdo7CyFDwtn
+4HF61Esyb4gzPT6QiSr0zvdTtgYBRZjAEPFVu3Dio0oZ5UQZ7fzdZfeixMQ8VMTQ
+4y4x5vik9B+cqmGiq9AW71ixlDYVWasgR093fXiD9NLT4DTtK+KLGYNjJ8eMRqfZ
+Ws7g7C+9aEGHfsGZ/SxLOumx/GfiTloal0dnq8TC7XQ/JuNdB9qjoXzRF+faDUsj
+WuvNSQEqUXW1dzJjBvroEvgTdfCJfRpIgOrc256qvDMp1SxchMFltPlo5mbSMKu1
+x1p4UkAzx543meMlRXOgx2/hnBm6H6L0FsSyDS6P224yF+30eeODD4Ju4BCyQ0jO
+IpUxmUnApo/m0eRelI6TRl7jK6aGqSYUNhFBuFxSPKgKYBpFhVzRM63Jsvib82rY
+438q3sIOUdxZY6pvMOWRkdUVoz7WBExTdx5NtGX4kdW5QtcQHM+2kht6sBnJsvcB
+JYcYIwAUeA5vdRfwLKuZn6SgAUKdgeOtuf+cPR3/E68LZr784SlokiHLtQkfk98j
+NXm6fJjXwJvwiM2IiFyg8aUwEEDX5U+QOCA0wYrgUQ/h8iathvBJKSc9jQARAQAB
+tEJDZW50T1MtNyBLZXkgKENlbnRPUyA3IE9mZmljaWFsIFNpZ25pbmcgS2V5KSA8
+c2VjdXJpdHlAY2VudG9zLm9yZz6JAjUEEwECAB8FAlOn/0sCGwMGCwkIBwMCBBUC
+CAMDFgIBAh4BAheAAAoJECTGqKf0qA61TN0P/2730Th8cM+d1pEON7n0F1YiyxqG
+QzwpC2Fhr2UIsXpi/lWTXIG6AlRvrajjFhw9HktYjlF4oMG032SnI0XPdmrN29lL
+F+ee1ANdyvtkw4mMu2yQweVxU7Ku4oATPBvWRv+6pCQPTOMe5xPG0ZPjPGNiJ0xw
+4Ns+f5Q6Gqm927oHXpylUQEmuHKsCp3dK/kZaxJOXsmq6syY1gbrLj2Anq0iWWP4
+Tq8WMktUrTcc+zQ2pFR7ovEihK0Rvhmk6/N4+4JwAGijfhejxwNX8T6PCuYs5Jiv
+hQvsI9FdIIlTP4XhFZ4N9ndnEwA4AH7tNBsmB3HEbLqUSmu2Rr8hGiT2Plc4Y9AO
+aliW1kOMsZFYrX39krfRk2n2NXvieQJ/lw318gSGR67uckkz2ZekbCEpj/0mnHWD
+3R6V7m95R6UYqjcw++Q5CtZ2tzmxomZTf42IGIKBbSVmIS75WY+cBULUx3PcZYHD
+ZqAbB0Dl4MbdEH61kOI8EbN/TLl1i077r+9LXR1mOnlC3GLD03+XfY8eEBQf7137
+YSMiW5r/5xwQk7xEcKlbZdmUJp3ZDTQBXT06vavvp3jlkqqH9QOE8ViZZ6aKQLqv
+pL+4bs52jzuGwTMT7gOR5MzD+vT0fVS7Xm8MjOxvZgbHsAgzyFGlI1ggUQmU7lu3
+uPNL0eRx4S1G4Jn5
+=OGYX
+-----END PGP PUBLIC KEY BLOCK-----
+PUBLIC_CENTOS_7_END
+  printf '%s  %s\n' '8b48b04b336bd725b9e611c441c65456a4168083c4febc28e88828d8ec14827f' "$stage/centos.asc" | sha256sum --check --status || exit 1
+  cat > "$stage/epel.asc" <<'PUBLIC_EPEL_7_END' || exit 1
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+Version: GnuPG v1.4.11 (GNU/Linux)
+
+mQINBFKuaIQBEAC1UphXwMqCAarPUH/ZsOFslabeTVO2pDk5YnO96f+rgZB7xArB
+OSeQk7B90iqSJ85/c72OAn4OXYvT63gfCeXpJs5M7emXkPsNQWWSju99lW+AqSNm
+jYWhmRlLRGl0OO7gIwj776dIXvcMNFlzSPj00N2xAqjMbjlnV2n2abAE5gq6VpqP
+vFXVyfrVa/ualogDVmf6h2t4Rdpifq8qTHsHFU3xpCz+T6/dGWKGQ42ZQfTaLnDM
+jToAsmY0AyevkIbX6iZVtzGvanYpPcWW4X0RDPcpqfFNZk643xI4lsZ+Y2Er9Yu5
+S/8x0ly+tmmIokaE0wwbdUu740YTZjCesroYWiRg5zuQ2xfKxJoV5E+Eh+tYwGDJ
+n6HfWhRgnudRRwvuJ45ztYVtKulKw8QQpd2STWrcQQDJaRWmnMooX/PATTjCBExB
+9dkz38Druvk7IkHMtsIqlkAOQMdsX1d3Tov6BE2XDjIG0zFxLduJGbVwc/6rIc95
+T055j36Ez0HrjxdpTGOOHxRqMK5m9flFbaxxtDnS7w77WqzW7HjFrD0VeTx2vnjj
+GqchHEQpfDpFOzb8LTFhgYidyRNUflQY35WLOzLNV+pV3eQ3Jg11UFwelSNLqfQf
+uFRGc+zcwkNjHh5yPvm9odR1BIfqJ6sKGPGbtPNXo7ERMRypWyRz0zi0twARAQAB
+tChGZWRvcmEgRVBFTCAoNykgPGVwZWxAZmVkb3JhcHJvamVjdC5vcmc+iQI4BBMB
+AgAiBQJSrmiEAhsPBgsJCAcDAgYVCAIJCgsEFgIDAQIeAQIXgAAKCRBqL66iNSxk
+5cfGD/4spqpsTjtDM7qpytKLHKruZtvuWiqt5RfvT9ww9GUUFMZ4ZZGX4nUXg49q
+ixDLayWR8ddG/s5kyOi3C0uX/6inzaYyRg+Bh70brqKUK14F1BrrPi29eaKfG+Gu
+MFtXdBG2a7OtPmw3yuKmq9Epv6B0mP6E5KSdvSRSqJWtGcA6wRS/wDzXJENHp5re
+9Ism3CYydpy0GLRA5wo4fPB5uLdUhLEUDvh2KK//fMjja3o0L+SNz8N0aDZyn5Ax
+CU9RB3EHcTecFgoy5umRj99BZrebR1NO+4gBrivIfdvD4fJNfNBHXwhSH9ACGCNv
+HnXVjHQF9iHWApKkRIeh8Fr2n5dtfJEF7SEX8GbX7FbsWo29kXMrVgNqHNyDnfAB
+VoPubgQdtJZJkVZAkaHrMu8AytwT62Q4eNqmJI1aWbZQNI5jWYqc6RKuCK6/F99q
+thFT9gJO17+yRuL6Uv2/vgzVR1RGdwVLKwlUjGPAjYflpCQwWMAASxiv9uPyYPHc
+ErSrbRG0wjIfAR3vus1OSOx3xZHZpXFfmQTsDP7zVROLzV98R3JwFAxJ4/xqeON4
+vCPFU6OsT3lWQ8w7il5ohY95wmujfr6lk89kEzJdOTzcn7DBbUru33CQMGKZ3Evt
+RjsC7FDbL017qxS+ZVA/HGkyfiu4cpgV8VUnbql5eAZ+1Ll6Dw==
+=hdPa
+-----END PGP PUBLIC KEY BLOCK-----
+PUBLIC_EPEL_7_END
+  printf '%s  %s\n' '028b9accc59bab1d21f2f3f544df5469910581e728a64fd8c411a725a82300c2' "$stage/epel.asc" | sha256sum --check --status || exit 1
+  rpm --import "$stage/centos.asc" "$stage/epel.asc" || exit 1
+  chmod 0644 "$stage/centos.asc" "$stage/epel.asc" || exit 1
+  mv -fT -- "$stage/centos.asc" "$key_dir/RPM-GPG-KEY-vpn-CentOS-7" || exit 1
+  mv -fT -- "$stage/epel.asc" "$key_dir/RPM-GPG-KEY-vpn-EPEL-7" || exit 1
+)
+
 probe_url() {
-  curl -4 -fsIL --connect-timeout 5 --max-time 10 "$1" >/dev/null 2>&1
+  local xml
+  xml=$(curl -q --proto '=https' --proto-redir '=https' -4 -fsSL \
+    --connect-timeout 5 --max-time 12 --max-filesize 1048576 "$1" 2>/dev/null) || return 1
+  [[ "$xml" == *"<repomd"* ]]
+}
+
+# 只从本次核验的四个仓库安装，沿用原来的依赖包列表。
+vpn_signed_yum() {
+  yum --noplugins --disablerepo='*' --enablerepo=base,updates,extras,epel \
+    --setopt=gpgcheck=1 --setopt=localpkg_gpgcheck=1 "$@"
+}
+
+# 在同一 baseurl 中列出可用的 HTTPS 归档源，优先使用阿里云内网。
+repo_urls() {
+  local path="$1" url gap=""
+  shift
+  for url in "$@"; do
+    printf '%s%s/%s/' "$gap" "$url" "$path"
+    gap=$'\n        '
+  done
 }
 
 fix_centos7_repos() {
   bigecho "检测并配置 CentOS 7 Vault 与 EPEL 归档源..."
   local arch
   arch=$(uname -m)
-  local base_mirror="" epel_mirror=""
+  local -a base_mirrors=() epel_mirrors=()
 
   # 优先阿里云内网源（免公网流量、最快），其次阿里云公网源，最后官方归档源
   local cand
   for cand in \
-    "http://mirrors.cloud.aliyuncs.com/centos-vault/7.9.2009" \
+    "https://mirrors.cloud.aliyuncs.com/centos-vault/7.9.2009" \
     "https://mirrors.aliyun.com/centos-vault/7.9.2009" \
-    "http://mirrors.aliyun.com/centos-vault/7.9.2009" \
     "https://vault.centos.org/7.9.2009"; do
-    if probe_url "${cand}/os/${arch}/repodata/repomd.xml"; then
-      base_mirror="$cand"
-      break
+    if probe_url "$cand/os/$arch/repodata/repomd.xml" &&
+       probe_url "$cand/updates/$arch/repodata/repomd.xml" &&
+       probe_url "$cand/extras/$arch/repodata/repomd.xml"; then
+      base_mirrors+=("$cand")
     fi
   done
 
   for cand in \
-    "http://mirrors.cloud.aliyuncs.com/epel-archive/7" \
+    "https://mirrors.cloud.aliyuncs.com/epel-archive/7" \
     "https://mirrors.aliyun.com/epel-archive/7" \
-    "http://mirrors.aliyun.com/epel-archive/7" \
     "https://archives.fedoraproject.org/pub/archive/epel/7"; do
     if probe_url "${cand}/${arch}/repodata/repomd.xml"; then
-      epel_mirror="$cand"
-      break
+      epel_mirrors+=("$cand")
     fi
   done
 
-  if [ -n "$base_mirror" ] && [ -n "$epel_mirror" ]; then
-    echo "使用 CentOS 7 基础归档源: $base_mirror"
-    echo "使用 EPEL 7 归档源:      $epel_mirror"
-    mkdir -p "/etc/yum.repos.d/backup-$SYS_DT"
-    mv -f /etc/yum.repos.d/*.repo "/etc/yum.repos.d/backup-$SYS_DT/" 2>/dev/null || true
+  if [[ -n "${base_mirrors[0]:-}" && -n "${epel_mirrors[0]:-}" ]]; then
+    echo "使用 CentOS 7 基础归档源: ${base_mirrors[*]}"
+    echo "使用 EPEL 7 归档源:      ${epel_mirrors[*]}"
+    install_vpn_signing_keys || exiterr "公钥摘要核验、导入或保存失败，已终止安装。"
+    local backup_dir="/etc/yum.repos.d/backup-$SYS_DT" file
+    mkdir -p "$backup_dir" || exiterr "无法创建软件源备份目录"
+    for file in /etc/yum.repos.d/*.repo; do
+      [[ -e "$file" || -L "$file" ]] || continue
+      mv -f -- "$file" "$backup_dir/" || exiterr "原软件源备份失败"
+    done
 
-    cat > /etc/yum.repos.d/CentOS-Base.repo <<EOF
+    cat > /etc/yum.repos.d/CentOS-Base.repo <<EOF || exiterr "写入 CentOS 仓库失败"
 [base]
 name=CentOS-7.9.2009 - Base (Vault)
-baseurl=${base_mirror}/os/\$basearch/
-gpgcheck=0
+baseurl=$(repo_urls 'os/$basearch' "${base_mirrors[@]}")
+failovermethod=priority
+sslverify=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-vpn-CentOS-7
 enabled=1
 
 [updates]
 name=CentOS-7.9.2009 - Updates (Vault)
-baseurl=${base_mirror}/updates/\$basearch/
-gpgcheck=0
+baseurl=$(repo_urls 'updates/$basearch' "${base_mirrors[@]}")
+failovermethod=priority
+sslverify=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-vpn-CentOS-7
 enabled=1
 
 [extras]
 name=CentOS-7.9.2009 - Extras (Vault)
-baseurl=${base_mirror}/extras/\$basearch/
-gpgcheck=0
+baseurl=$(repo_urls 'extras/$basearch' "${base_mirrors[@]}")
+failovermethod=priority
+sslverify=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-vpn-CentOS-7
 enabled=1
 EOF
 
-    cat > /etc/yum.repos.d/epel.repo <<EOF
+    cat > /etc/yum.repos.d/epel.repo <<EOF || exiterr "写入 EPEL 仓库失败"
 [epel]
 name=Extra Packages for Enterprise Linux 7 - \$basearch (Archive)
-baseurl=${epel_mirror}/\$basearch
-gpgcheck=0
+baseurl=$(repo_urls '$basearch' "${epel_mirrors[@]}")
+failovermethod=priority
+sslverify=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-vpn-EPEL-7
 enabled=1
 EOF
 
-    yum clean all >/dev/null 2>&1 || true
-    yum makecache fast >/dev/null 2>&1 || yum makecache >/dev/null 2>&1 || exiterr "yum makecache 失败，请检查服务器网络与 DNS。"
+    vpn_signed_yum clean all >/dev/null 2>&1 || true
+    vpn_signed_yum makecache fast >/dev/null 2>&1 || vpn_signed_yum makecache >/dev/null 2>&1 || exiterr "yum makecache 失败，请检查服务器网络与 DNS。"
   else
-    warn "未能探测到归档镜像（base=${base_mirror:-none}, epel=${epel_mirror:-none}），尝试继续使用系统现有 yum 源..."
+    exiterr "没有可用的 CentOS 或 EPEL HTTPS 归档源，未回退到未核验的软件源。请检查网络、DNS、系统时间和 CA 证书。"
   fi
 }
 
 install_packages() {
   bigecho "安装 VPN 与网络依赖包（ca-certificates、libreswan、xl2tpd、ppp、iptables、iproute 等）..."
-  yum install -y \
+  vpn_signed_yum install -y \
     ca-certificates curl wget iproute net-tools bind-utils iptables openssl gawk \
     ppp xl2tpd libreswan || exiterr "yum 安装核心软件失败，请检查 yum 源配置。"
 
@@ -978,12 +1090,10 @@ detect_public_egress_ip() {
   local detected=""
   local url
   for url in \
-    "https://ip1.ipip.sh/" \
-    "http://ip1.ipip.sh/" \
-    "http://ipv4.icanhazip.com" \
-    "http://api.ipify.org" \
-    "http://checkip.amazonaws.com"; do
-    detected=$(curl -4 -fsS --connect-timeout 4 --max-time 7 --interface "$priv_ip" "$url" 2>/dev/null | tr -d ' \r\n' || true)
+    "https://ipv4.icanhazip.com" \
+    "https://api.ipify.org" \
+    "https://checkip.amazonaws.com"; do
+    detected=$(curl -q --proto '=https' -4 -fsS --connect-timeout 4 --max-time 7 --interface "$priv_ip" "$url" 2>/dev/null | tr -d ' \r\n' || true)
     if check_ip "$detected"; then
       printf '%s' "$detected"
       return 0
@@ -1356,9 +1466,12 @@ printf '%-4s %-8s %-16s %-16s %-16s %-10s %-16s\n' "IDX" "IFACE" "PRIV_IP" "CONF
 while IFS='|' read -r IDX IFACE PRIV_IP PREFIX NETMASK SUBNET GATEWAY PUB_IP L2TP_NET L2TP_LOCAL L2TP_POOL XAUTH_NET XAUTH_POOL RT_TABLE; do
   case "$IDX" in ''|'#'*) continue ;; esac
   st=$(systemctl is-active "xl2tpd-multi@${IDX}" 2>/dev/null || echo "inactive")
-  live=$(curl -4 -fsS --connect-timeout 3 --max-time 5 --interface "$PRIV_IP" https://ip1.ipip.sh/ 2>/dev/null | tr -d ' \r\n')
-  [ -z "$live" ] && live=$(curl -4 -fsS --connect-timeout 3 --max-time 5 --interface "$PRIV_IP" http://ip1.ipip.sh/ 2>/dev/null | tr -d ' \r\n')
-  [ -z "$live" ] && live=$(curl -4 -fsS --connect-timeout 3 --max-time 5 --interface "$PRIV_IP" http://ipv4.icanhazip.com 2>/dev/null | tr -d ' \r\n')
+  live=""
+  for url in "https://ipv4.icanhazip.com" "https://api.ipify.org" "https://checkip.amazonaws.com"; do
+    live=$(curl -q --proto '=https' -4 -fsS --connect-timeout 3 --max-time 5 --interface "$PRIV_IP" "$url" 2>/dev/null | tr -d ' \r\n')
+    [[ $live =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && break
+    live=""
+  done
   [ -z "$live" ] && live="TIMEOUT"
   printf '%-4s %-8s %-16s %-16s %-16s %-10s %-16s\n' "$IDX" "$IFACE" "$PRIV_IP" "${PUB_IP:-N/A}" "$L2TP_NET" "$st" "$live"
 done < "$TOPO_FILE"
